@@ -21,6 +21,8 @@ pub struct Cli {
 /// The commands of `dfs`.
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Show the account's balance, total deposited, and rate and cost limits
+    Account,
     /// Sign in, show who is signed in, and sign out
     #[command(subcommand)]
     Auth(AuthCommand),

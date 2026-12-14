@@ -17,21 +17,39 @@ pub fn json(shell: &mut Shell, value: &Value) -> Result<(), Failure> {
 }
 
 /// Prints one record: a JSON object when piped, and on a terminal one `name  value` line
-/// per field, with the values lined up.
+/// per field, with the values lined up. On a terminal a nested object is spread over one
+/// line per field inside it, named by its dotted path, such as `limits.day.total`.
 pub fn record(shell: &mut Shell, record: Map<String, Value>) -> Result<(), Failure> {
     if !shell.stdout_is_terminal() {
         return json(shell, &Value::Object(record));
     }
-    let width = record
-        .keys()
-        .map(|key| key.chars().count())
+    let mut lines = Vec::new();
+    for (key, value) in &record {
+        flatten(key.clone(), value, &mut lines);
+    }
+    let width = lines
+        .iter()
+        .map(|(key, _)| key.chars().count())
         .max()
         .unwrap_or(0);
     let mut text = String::new();
-    for (key, value) in &record {
-        text.push_str(&format!("{key:width$}  {}\n", plain(value)));
+    for (key, value) in &lines {
+        text.push_str(&format!("{key:width$}  {value}\n"));
     }
     shell.write_data(&text)
+}
+
+/// The `path  value` lines of a value: one for a scalar or an array, and one per field,
+/// at any depth, for an object that has fields.
+fn flatten(path: String, value: &Value, lines: &mut Vec<(String, String)>) {
+    match value {
+        Value::Object(fields) if !fields.is_empty() => {
+            for (key, value) in fields {
+                flatten(format!("{path}.{key}"), value, lines);
+            }
+        }
+        other => lines.push((path, plain(other))),
+    }
 }
 
 /// A value as a person reads it: text without quotes, a dash for nothing, JSON otherwise.

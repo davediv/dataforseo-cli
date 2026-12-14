@@ -28,6 +28,7 @@ const INVOCATIONS: &[(&[&str], i32)] = &[
     (&["--profile"], 2),
     (&["--no-such-flag"], 2),
     (&["stray"], 2),
+    (&["account"], 3),
     (&["auth"], 2),
     (&["auth", "--help"], 0),
     (&["auth", "status"], 3),
