@@ -56,6 +56,15 @@ impl Method {
         }
     }
 
+    /// The method called `name`, which must be `GET` or `POST` in upper case.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "GET" => Some(Self::Get),
+            "POST" => Some(Self::Post),
+            _ => None,
+        }
+    }
+
     fn to_reqwest(self) -> reqwest::Method {
         match self {
             Self::Get => reqwest::Method::GET,
@@ -76,13 +85,17 @@ impl fmt::Display for Method {
 /// `serp/google/organic/live/advanced`, `/serp/…`, `v3/serp/…` and `/v3/serp/…` all give
 /// `/v3/serp/google/organic/live/advanced`.
 pub fn normalize_path(path: &str) -> String {
-    let path = path.trim_start_matches('/');
-    let path = if path == "v3" {
-        ""
-    } else {
-        path.strip_prefix("v3/").unwrap_or(path)
-    };
-    format!("/v3/{}", path.trim_start_matches('/'))
+    format!("/v3/{}", bare_path(path))
+}
+
+/// The path as the catalogue writes it: no `/` at either end and no `v3/` prefix.
+pub(crate) fn bare_path(path: &str) -> &str {
+    let path = path.trim_matches('/');
+    match path.strip_prefix("v3") {
+        Some("") => "",
+        Some(rest) if rest.starts_with('/') => rest.trim_start_matches('/'),
+        _ => path,
+    }
 }
 
 /// A credential, kept out of every `Debug` output.
@@ -269,7 +282,7 @@ fn validated_base_url(url: &str) -> Result<String, Error> {
 /// ring has no post-quantum key exchange; switching means enabling rustls's `aws_lc_rs`
 /// feature in place of `ring` and calling `rustls::crypto::aws_lc_rs::default_provider`.
 #[allow(deprecated)]
-fn install_crypto_provider() {
+pub(crate) fn install_crypto_provider() {
     if rustls::crypto::CryptoProvider::get_default().is_none() {
         // Losing a race with another installer is fine: any installed provider works.
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -305,6 +318,19 @@ mod tests {
         );
         assert_eq!(normalize_path("v30/x"), "/v3/v30/x");
         assert_eq!(normalize_path("/v3"), "/v3/");
+        assert_eq!(
+            normalize_path("serp/google/locations/"),
+            "/v3/serp/google/locations"
+        );
+    }
+
+    #[test]
+    fn method_names() {
+        assert_eq!(Method::from_name("GET"), Some(Method::Get));
+        assert_eq!(Method::from_name("POST"), Some(Method::Post));
+        assert_eq!(Method::from_name("post"), None);
+        assert_eq!(Method::from_name("DELETE"), None);
+        assert_eq!(Method::Post.to_string(), "POST");
     }
 
     #[test]

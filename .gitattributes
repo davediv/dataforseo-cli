@@ -1,3 +1,7 @@
 # Check every text file out with LF endings on every platform, so formatting
 # checks and output snapshots give the same result on Windows.
 * text=auto eol=lf
+
+# Written by the catalogue generator from the specification and overlay.yaml.
+# Review the overlay, not this file.
+crates/dataforseo-client/catalogue/catalogue.json linguist-generated=true

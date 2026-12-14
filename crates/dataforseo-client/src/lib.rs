@@ -10,8 +10,12 @@
 //! [`Response`] carries its own outcome. Results stay dynamic JSON
 //! ([`serde_json::Value`]); the crate has no typed response models.
 //!
+//! The [`catalogue`] describes every endpoint: its path, method, family, kind
+//! and parameters. It is built into the crate, so reading it needs no network.
+//!
 //! [`dataforseo-cli`]: https://crates.io/crates/dataforseo-cli
 
+pub mod catalogue;
 mod client;
 mod error;
 mod response;

@@ -8,14 +8,28 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Builds an endpoint catalogue from DataForSEO's OpenAPI specification. Only
+# the generator (`examples/catalogue-gen.rs`) turns it on, so the YAML parser
+# stays out of every other build.
+catalogue-build = ["dep:serde-saphyr"]
+
 [dependencies]
 reqwest.workspace = true
 rustls.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+serde-saphyr = { workspace = true, optional = true }
 
 [dev-dependencies]
+# The catalogue build is compiled into the unit tests without the feature.
+serde-saphyr.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
 wiremock.workspace = true
+
+[[example]]
+name = "catalogue-gen"
+required-features = ["catalogue-build"]
 
 [lints]
 workspace = true

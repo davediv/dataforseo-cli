@@ -1,0 +1,144 @@
+# The hand-kept half of the endpoint catalogue.
+#
+# The generator reads this file, takes DataForSEO's OpenAPI specification at
+# the commit pinned below, applies the additions and corrections listed here,
+# and writes `catalogue.json`, the compact catalogue the crate embeds:
+#
+#   cargo run -p dataforseo-client --features catalogue-build --example catalogue-gen
+#
+# Edit this file, never `catalogue.json`. After any change here, run the
+# generator again and commit both files together.
+
+# The specification the catalogue is built from. It has no version tags, so the
+# commit is its only version. To move the pin, change `commit` and `committed`
+# together: `committed` is that commit's committer date, and it is what orders
+# two catalogues by age.
+specification:
+  repository: dataforseo/OpenApiDocumentation
+  file: openapi_specification.yaml
+  commit: f80d358027ae9a427b6c16c31d23e1ac1d6d1956
+  committed: "2026-11-22T16:36:42Z"
+
+# Endpoints that docs.dataforseo.com documents and the specification lacks.
+#
+# `borrow` copies the named parameters, with their types and descriptions, from
+# an endpoint of the specification; without `parameters` it copies them all.
+# The generator fails when a borrowed name is missing there, so drift in the
+# specification is noticed here. `parameters` defines a parameter in full, and
+# wins over a borrowed one of the same name. `kind` is worked out from the path
+# unless it is given.
+endpoints:
+  # Google Web Mode SERP (docs.dataforseo.com/v3/serp/google/web_mode/overview).
+  # Its request tables list only the main fields; the descriptions and the
+  # overview also name the location and language alternatives, `os`, `tag` and
+  # `priority`, so those are borrowed from the Google Organic endpoints too.
+  - path: serp/google/web_mode/task_post
+    method: POST
+    description: >-
+      Sets a task to collect Google search results in Web Mode, the "Web" tab
+      of Google Search, for the specified keyword, location and language.
+    borrow:
+      from: serp/google/organic/task_post
+      parameters: [keyword, location_code, location_name, location_coordinate, language_code, language_name, depth, device, os, tag, priority, pingback_url, postback_url, postback_data]
+
+  - path: serp/google/web_mode/tasks_ready
+    method: GET
+    description: >-
+      Lists the completed Google Web Mode SERP tasks whose results have not
+      been collected yet.
+
+  - path: serp/google/web_mode/task_get/regular/{id}
+    method: GET
+    description: >-
+      Returns the regular results of a Google Web Mode SERP task by its id:
+      the organic results of the "Web" tab.
+    borrow:
+      from: serp/google/organic/task_get/regular/{id}
+
+  - path: serp/google/web_mode/task_get/advanced/{id}
+    method: GET
+    description: >-
+      Returns the advanced results of a Google Web Mode SERP task by its id:
+      the organic results of the "Web" tab with every extra SERP element.
+    borrow:
+      from: serp/google/organic/task_get/advanced/{id}
+
+  - path: serp/google/web_mode/task_get/html/{id}
+    method: GET
+    description: >-
+      Returns the raw HTML page of a Google Web Mode SERP task by its id.
+    borrow:
+      from: serp/google/organic/task_get/html/{id}
+
+  - path: serp/google/web_mode/live/regular
+    method: POST
+    description: >-
+      Returns real-time Google search results in Web Mode, the "Web" tab of
+      Google Search: the organic results only.
+    borrow:
+      from: serp/google/organic/live/regular
+      parameters: [keyword, location_code, location_name, location_coordinate, language_code, language_name, depth, resolve_goto_urls, device, os, tag]
+
+  - path: serp/google/web_mode/live/advanced
+    method: POST
+    description: >-
+      Returns real-time Google search results in Web Mode, the "Web" tab of
+      Google Search, with every extra SERP element.
+    borrow:
+      from: serp/google/organic/live/advanced
+      parameters: [keyword, location_code, location_name, location_coordinate, language_code, language_name, depth, resolve_goto_urls, device, os, tag]
+
+  - path: serp/google/web_mode/live/html
+    method: POST
+    description: >-
+      Returns the raw HTML page of real-time Google search results in Web
+      Mode, the "Web" tab of Google Search.
+    borrow:
+      from: serp/google/organic/live/html
+      parameters: [keyword, location_code, location_name, location_coordinate, language_code, language_name, depth, device, os, tag]
+
+  # docs.dataforseo.com/v3/appendix/goto_url_converter
+  - path: appendix/goto_url_converter
+    method: POST
+    description: >-
+      Converts Google goto redirect URLs into their final destination URLs.
+    parameters:
+      - name: goto_urls
+        type: array
+        items: string
+        description: |-
+          goto redirect URLs to resolve
+          required field
+          an array of Google goto redirect URLs you want to convert into final destination URLs
+          Note: you can specify up to 100 URLs in this array;
+          goto redirect URLs that cannot be resolved (for example, expired links) are returned in the results with the null value in the url field
+    borrow:
+      from: serp/google/organic/live/advanced
+      parameters: [tag]
+
+  # docs.dataforseo.com/v3/appendix/id_list names `ai_optimization` among the
+  # families that have an id list; the specification has the other ten.
+  - path: ai_optimization/id_list
+    method: POST
+    description: >-
+      Lists the ids and metadata of the AI Optimization tasks created within
+      the specified time period, both successful and uncompleted.
+    borrow:
+      from: serp/id_list
+
+# Corrections to known errors in the specification.
+corrections:
+  # A parameter given the wrong type. The fix applies to every endpoint that
+  # has the parameter, and the generator fails when none has it with the
+  # `from` type, so a fix made upstream is noticed.
+  parameter_types:
+    - name: browser_screen_resolution_ratio
+      from: integer
+      to: number
+      reason: The documented range is 0.5 to 3, which an integer cannot hold.
+
+  # An endpoint whose kind the path does not tell.
+  kinds:
+    - path: appendix/user_data
+      kind: other
+      reason: Account data, not a reference list.
