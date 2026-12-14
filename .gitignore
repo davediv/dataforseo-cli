@@ -1,5 +1,6 @@
 # Project docs (repository root only)
 /docs/
+.DS_Store
 
 # Agent instruction files, in any directory
 CLAUDE.md
