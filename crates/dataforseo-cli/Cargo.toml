@@ -1,0 +1,20 @@
+[package]
+name = "dataforseo-cli"
+description = "The whole DataForSEO v3 API on the command line, for AI agents and scripts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["dataforseo", "seo", "cli", "serp", "keywords"]
+categories = ["command-line-utilities"]
+
+[[bin]]
+name = "dfs"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+
+[lints]
+workspace = true

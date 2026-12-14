@@ -1,3 +1,6 @@
+# Build output
+/target/
+
 # Project docs (repository root only)
 /docs/
 .DS_Store

@@ -1,0 +1,14 @@
+[package]
+name = "dataforseo-client"
+description = "Internal HTTP client of dataforseo-cli. Unsupported, with no stability promise; use the dataforseo-cli crate instead"
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true
