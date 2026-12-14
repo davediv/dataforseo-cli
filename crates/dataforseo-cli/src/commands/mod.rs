@@ -2,6 +2,7 @@
 //! the command does.
 
 pub mod account;
+pub mod api;
 pub mod auth;
 pub mod config;
 pub mod describe;
@@ -15,6 +16,7 @@ use crate::shell::Shell;
 pub fn execute(command: Command, shell: &mut Shell) -> Result<(), Failure> {
     match command {
         Command::Account => account::execute(shell),
+        Command::Api(args) => api::execute(args, shell),
         Command::Auth(command) => auth::execute(command, shell),
         Command::Config(command) => config::execute(command, shell),
         Command::Describe(args) => describe::execute(args, shell),

@@ -4,6 +4,7 @@
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
+use crate::commands::api::ApiArgs;
 use crate::commands::auth::AuthCommand;
 use crate::commands::config::ConfigCommand;
 use crate::commands::describe::DescribeArgs;
@@ -25,6 +26,8 @@ pub struct Cli {
 pub enum Command {
     /// Show the account's balance, total deposited, and rate and cost limits
     Account,
+    /// Call any endpoint: dfs api <PATH> name=value ...
+    Api(ApiArgs),
     /// Sign in, show who is signed in, and sign out
     #[command(subcommand)]
     Auth(AuthCommand),
@@ -52,6 +55,11 @@ pub struct GlobalOptions {
     /// Log each request and its timing to stderr, without credentials
     #[arg(short, long, global = true)]
     pub verbose: bool,
+
+    /// Send requests to DataForSEO's free sandbox, which answers with dummy data in the
+    /// same shape
+    #[arg(long, global = true)]
+    pub sandbox: bool,
 }
 
 /// A way to print a command's results.

@@ -28,7 +28,22 @@ const INVOCATIONS: &[(&[&str], i32)] = &[
     (&["--profile"], 2),
     (&["--no-such-flag"], 2),
     (&["stray"], 2),
+    (&["--sandbox"], 0),
     (&["account"], 3),
+    (&["api"], 2),
+    (
+        &["api", "serp/google/organic/live/advanced", "keyword=x"],
+        3,
+    ),
+    (&["--sandbox", "api", "appendix/user_data"], 3),
+    (
+        &[
+            "api",
+            "serp/google/organic/live/advanced",
+            "location_code=abc",
+        ],
+        2,
+    ),
     (&["auth"], 2),
     (&["auth", "--help"], 0),
     (&["auth", "status"], 3),

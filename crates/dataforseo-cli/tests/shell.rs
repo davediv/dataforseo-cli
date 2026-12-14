@@ -499,6 +499,7 @@ fn the_global_flags_are_parsed() {
             profile: Some("work".to_owned()),
             format: Some(Format::Csv),
             verbose: true,
+            ..GlobalOptions::default()
         }
     );
     assert!(options(&["-v"]).verbose);

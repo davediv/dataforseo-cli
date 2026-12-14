@@ -18,6 +18,7 @@ pub mod env;
 pub mod exit;
 pub mod failure;
 pub mod output;
+pub mod request;
 pub mod shell;
 pub mod suggest;
 pub mod trimmed;

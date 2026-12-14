@@ -14,7 +14,7 @@ use anstream::AutoStream;
 use anstream::stream::{AsLockedWrite, RawStream};
 use anstyle::{AnsiColor, Style};
 use clap::builder::StyledStr;
-use dataforseo_client::{Client, ClientBuilder, Event};
+use dataforseo_client::{Client, ClientBuilder, Event, Host};
 
 use crate::cli::GlobalOptions;
 use crate::env::Env;
@@ -241,10 +241,16 @@ impl Shell {
         })
     }
 
-    /// Starts a client for these credentials. With `--verbose` it logs every request and
-    /// its timing to stderr; the log never holds the credentials.
+    /// Starts a client for these credentials, for the sandbox host with `--sandbox`. With
+    /// `--verbose` it logs every request and its timing to stderr; the log never holds the
+    /// credentials.
     pub fn client(&self, login: impl Into<String>, password: impl Into<String>) -> ClientBuilder {
-        let mut builder = Client::builder(login, password);
+        let host = if self.options.sandbox {
+            Host::Sandbox
+        } else {
+            Host::Production
+        };
+        let mut builder = Client::builder(login, password).host(host);
         if let Some(url) = self.env.base_url() {
             builder = builder.base_url(url);
         }
