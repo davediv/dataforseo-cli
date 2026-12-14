@@ -3,14 +3,16 @@
 //! What the shell writes for each case is checked in-process, in `shell.rs`. Here are the
 //! things only a process shows: its environment, its real streams and its exit status.
 
-use std::io::{self, Write};
+mod support;
+
+use std::io;
 use std::process::{self, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use dataforseo_cli::env::Env;
 use dataforseo_cli::shell::Io;
 use serde_json::Value;
+use support::Panicking;
 
 /// Every way to invoke the commands that exist so far, with the exit code of each.
 const INVOCATIONS: &[(&[&str], i32)] = &[
@@ -191,35 +193,13 @@ fn piped_output_has_no_escape_sequences_whatever_the_environment_asks_for() {
 /// [`a_panic_reaches_a_script_as_one_json_error`].
 const PANICKING_CHILD: &str = "DFS_TEST_PANICKING_CHILD";
 
-/// A stdout that panics when it is written to, as a bug in a command would.
-struct Panicking;
-
-impl Write for Panicking {
-    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-        panic!("the writer gave up");
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 /// Rust prints its own report when something panics, and the test harness hides it from
 /// a test that runs in-process. So this test starts itself again as a child, and the
 /// child is `dfs` with a stdout that panics: its stderr is a real one.
 #[test]
 fn a_panic_reaches_a_script_as_one_json_error() {
     if std::env::var_os(PANICKING_CHILD).is_some() {
-        let io = Io {
-            stdin: Box::new(io::empty()),
-            stdout: Box::new(Panicking),
-            stderr: Box::new(io::stderr()),
-            stdin_is_terminal: false,
-            stdout_is_terminal: false,
-            stderr_is_terminal: false,
-            no_color: false,
-            env: Env::new(),
-        };
+        let io = Io::new(Panicking, io::stderr());
         process::exit(dataforseo_cli::run_process(["dfs", "--help"], io).into());
     }
 
@@ -238,7 +218,8 @@ fn a_panic_reaches_a_script_as_one_json_error() {
     assert_eq!(stderr.lines().count(), 1, "{stderr}");
     assert_eq!(error["kind"], "unexpected");
     assert!(message.contains("the writer gave up"), "{message}");
-    assert!(message.contains("cli.rs:"), "{message}");
+    // The panic is in the stdout `support` provides; its file and line come with it.
+    assert!(message.contains("support/mod.rs:"), "{message}");
 }
 
 /// With stdin left open and never written to, a command that read from it would never end.

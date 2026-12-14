@@ -21,7 +21,8 @@ mod error;
 mod response;
 
 pub use client::{
-    Client, ClientBuilder, DEFAULT_TIMEOUT, Event, Host, Method, USER_AGENT, normalise_path,
+    Client, ClientBuilder, DEFAULT_TIMEOUT, Event, Host, Method, USER_AGENT, bare_path,
+    normalise_path, trimmed_path, untrimmed_path,
 };
 pub use error::{Error, ErrorKind};
 pub use response::{Response, Task};

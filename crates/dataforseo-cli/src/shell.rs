@@ -16,7 +16,7 @@ use anstyle::{AnsiColor, Style};
 use clap::builder::StyledStr;
 use dataforseo_client::{Client, ClientBuilder, Event, Host};
 
-use crate::cli::{Format, GlobalOptions};
+use crate::cli::GlobalOptions;
 use crate::env::Env;
 use crate::failure::Failure;
 
@@ -60,6 +60,21 @@ pub struct Io {
 }
 
 impl Io {
+    /// A run with no input and no terminal, in an environment with nothing set, whose
+    /// stdout and stderr go to these writers. Change the fields to describe another run.
+    pub fn new(stdout: impl Write + Send + 'static, stderr: impl Write + Send + 'static) -> Self {
+        Self {
+            stdin: Box::new(io::empty()),
+            stdout: Box::new(stdout),
+            stderr: Box::new(stderr),
+            stdin_is_terminal: false,
+            stdout_is_terminal: false,
+            stderr_is_terminal: false,
+            no_color: false,
+            env: Env::default(),
+        }
+    }
+
     /// The process's own streams and environment.
     pub fn from_process() -> Self {
         let no_color = env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
@@ -84,6 +99,11 @@ impl Io {
     }
 }
 
+/// The failure to read stdin.
+fn unreadable_stdin(error: io::Error) -> Failure {
+    Failure::usage(format!("cannot read stdin: {error}"))
+}
+
 /// Whether a stream shows colour: only a terminal does, and not when `NO_COLOR` is set.
 const fn coloured(is_terminal: bool, no_color: bool) -> bool {
     is_terminal && !no_color
@@ -102,7 +122,8 @@ where
     }
 }
 
-/// What a command works with: the global flags, the two channels and what they are.
+/// What a command works with: the global flags, the environment, stdin, the two output
+/// channels and what each stream is.
 pub struct Shell {
     options: GlobalOptions,
     env: Env,
@@ -154,19 +175,15 @@ impl Shell {
         let mut text = String::new();
         self.stdin
             .read_to_string(&mut text)
-            .map_err(|error| Failure::usage(format!("cannot read stdin: {error}")))?;
+            .map_err(unreadable_stdin)?;
         Ok(text)
     }
 
-    /// Where a command writes its data, and nothing else.
+    /// Writes data to stdout, the channel for data and nothing else. A reader that stopped
+    /// listening is not a failure.
     ///
     /// A stdout that is not a terminal is buffered: the data reaches its reader when the
     /// buffer fills and when the command is over.
-    pub fn stdout(&mut self) -> &mut (dyn Write + Send) {
-        &mut *self.stdout
-    }
-
-    /// Writes data to stdout. A reader that stopped listening is not a failure.
     pub fn write_data(&mut self, text: &str) -> Result<(), Failure> {
         delivered(self.stdout.write_all(text.as_bytes()))
     }
@@ -184,11 +201,6 @@ impl Shell {
     /// Whether output on stdout may use colour.
     pub fn stdout_is_coloured(&self) -> bool {
         self.stdout_coloured
-    }
-
-    /// The format `--format` names, if it was given.
-    pub fn format(&self) -> Option<Format> {
-        self.options.format
     }
 
     /// Whether to print for a person rather than in a format: stdout is a terminal and
@@ -215,12 +227,20 @@ impl Shell {
                 Ok(_) if byte[0] == b'\n' => break,
                 Ok(_) => line.push(byte[0]),
                 Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                Err(error) => return Err(Failure::usage(format!("cannot read stdin: {error}"))),
+                Err(error) => return Err(unreadable_stdin(error)),
             }
         }
         let answer =
             String::from_utf8(line).map_err(|_| Failure::usage("the answer is not valid UTF-8"))?;
         Ok(answer.trim_end_matches('\r').to_owned())
+    }
+
+    /// Asks for a secret on stderr and reads it from the terminal without showing it. Only
+    /// for a command that [`Shell::can_prompt`].
+    pub fn ask_secret(&mut self, question: &str) -> Result<String, Failure> {
+        self.reporter.write(question);
+        rpassword::read_password()
+            .map_err(|error| Failure::usage(format!("cannot read the answer: {error}")))
     }
 
     /// The handle to stderr, for reporting from where the shell cannot be borrowed.

@@ -6,8 +6,7 @@
 //! of sending it.
 //!
 //! Live and task-result calls request DataForSEO's trimmed response (see
-//! [`crate::trimmed`]) unless `--full` is given. The trimmed response has no envelope: one
-//! task's `id`, `status_code` and `status_message` beside its result, and no cost.
+//! [`dataforseo_client::trimmed_path`]) unless `--full` is given. It reports no cost.
 //!
 //! stdout carries the unwrapped result alone: the `result` of every task, in one JSON
 //! array. stderr carries one summary line with the status, the number of tasks and items,
@@ -20,18 +19,17 @@ use std::time::{Duration, Instant};
 
 use clap::{Args, ValueEnum};
 use dataforseo_client::catalogue::{Catalogue, Endpoint};
-use dataforseo_client::{Method, Response, Task, normalise_path};
-use serde_json::{Map, Value, json};
+use dataforseo_client::{
+    Error, Method, Response, Task, normalise_path, trimmed_path, untrimmed_path,
+};
+use serde_json::{Value, json};
 
 use crate::exit::FailureKind;
 use crate::failure::Failure;
 use crate::request::Request;
 use crate::shape::{Shape, ShapeArgs};
 use crate::shell::Shell;
-use crate::{credentials, request, suggest, trimmed};
-
-/// The task status that means "no search results": a success with zero rows.
-const NO_RESULTS: u32 = 40102;
+use crate::{credentials, output, request, suggest};
 
 /// The flags of `dfs api`.
 #[derive(Debug, Args)]
@@ -84,10 +82,13 @@ pub struct ApiArgs {
 /// An HTTP method, as `--method` takes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum MethodArg {
+    /// GET, sent without a body
     Get,
+    /// POST, whose body is a JSON array of task objects
     Post,
 }
 
+/// The client's method for the one `--method` names.
 impl From<MethodArg> for Method {
     fn from(method: MethodArg) -> Self {
         match method {
@@ -100,19 +101,23 @@ impl From<MethodArg> for Method {
 /// Runs `dfs api`.
 pub fn execute(args: ApiArgs, shell: &mut Shell) -> Result<(), Failure> {
     let shape = Shape::new(&args.shape)?;
+    // A path written with `.ai` asks for the trimmed response: the catalogue knows it
+    // without the suffix.
+    let (path, trimmed) = untrimmed_path(&args.path);
     let catalogue = Catalogue::embedded();
-    let endpoint = catalogue.get(&args.path);
+    let endpoint = catalogue.get(path);
     if endpoint.is_none() {
-        shell.warn(&not_in_catalogue(catalogue, &args.path));
+        shell.warn(&not_in_catalogue(catalogue, path));
     }
-    let body = match &args.data {
-        Some(data) => Some(read_body(shell, data)?),
-        None => None,
-    };
+    let body = args
+        .data
+        .as_deref()
+        .map(|data| read_body(shell, data))
+        .transpose()?;
     let method = args.method.map(Method::from);
-    let mut request = request::build(endpoint, &args.path, &args.parameters, body, method)?;
-    if !args.full && endpoint.is_some_and(trimmed::applies) {
-        request.path = trimmed::suffixed(&request.path);
+    let mut request = request::build(endpoint, path, &args.parameters, body, method)?;
+    if trimmed || (!args.full && endpoint.is_some_and(Endpoint::has_trimmed_response)) {
+        request.path = trimmed_path(&request.path);
     }
     if args.dry_run {
         return dry_run(shell, &shape, &request);
@@ -121,64 +126,33 @@ pub fn execute(args: ApiArgs, shell: &mut Shell) -> Result<(), Failure> {
     let client = credentials::client(shell)?;
     let started = Instant::now();
     let sent = client.request(request.method, &request.path, request.body.as_ref());
-    let answer = shell.block_on(sent)?;
-    let elapsed = started.elapsed();
-    let response = match answer {
-        Ok(response) if is_trimmed(&response) => {
-            return print_trimmed(shell, &shape, args.raw, response.into_raw(), elapsed);
-        }
-        Ok(response) => response,
-        // The trimmed response carries its task's status at the top, so "no search results"
-        // arrives as a failed response instead of a failed task. The client keeps no body
-        // for a failed response: its status is all `--raw` can print.
-        Err(error) if error.api_code() == Some(NO_RESULTS) => {
-            let status = json!({"status_code": NO_RESULTS, "status_message": error.message()});
-            return print_trimmed(shell, &shape, args.raw, status, elapsed);
-        }
-        Err(error) => return Err(error.into()),
-    };
+    let response = shell.block_on(sent)??;
+    let summary = Summary::of(&response, started.elapsed());
+    let (tasks, failed) = (summary.tasks, summary.failed);
+    let summary = summary.to_string();
+    let failure = response
+        .check()
+        .err()
+        .map(|first| task_failure(&first, failed, tasks));
 
-    let failed: Vec<&Task> = response
-        .tasks()
-        .iter()
-        .filter(|task| failed(task))
-        .collect();
-    let all_failed = !failed.is_empty() && failed.len() == response.tasks().len();
-    if args.raw {
-        shape.print(shell, response.to_raw())?;
-    } else if !all_failed {
-        shape.print(shell, unwrapped(&response))?;
-    }
-    let summary = Summary {
-        status_code: response.status_code(),
-        status_message: response.status_message(),
-        tasks: response.tasks().len(),
-        failed: failed.len(),
-        items: response.tasks().iter().map(items_in).sum(),
-        cost: Some(response.total_cost()),
-        elapsed,
+    let printed = if args.raw {
+        shape.print(shell, response.into_raw())
+    } else if failed > 0 && failed == tasks {
+        Ok(())
+    } else {
+        shape.print(shell, results(response))
     };
-    shell.note(&summary.to_string());
-
-    let Some(first) = failed.first().and_then(|task| task.error()) else {
-        return Ok(());
-    };
-    if all_failed {
-        return Err(Failure::from(first));
+    // The call is over and paid for: its summary and its outcome are told whatever
+    // printing made of it.
+    shell.note(&summary);
+    match (failure, printed) {
+        (Some(failure), Err(unprinted)) => {
+            shell.warn(unprinted.message());
+            Err(failure)
+        }
+        (Some(failure), Ok(())) => Err(failure),
+        (None, printed) => printed,
     }
-    let partial = Failure::new(
-        FailureKind::PartialFailure,
-        format!(
-            "{} of {} tasks failed; the first: {}",
-            failed.len(),
-            response.tasks().len(),
-            first.message()
-        ),
-    );
-    Err(match first.api_code() {
-        Some(code) => partial.with_api_code(code),
-        None => partial,
-    })
 }
 
 /// The warning for a path the catalogue does not hold, naming the nearest path it does.
@@ -186,8 +160,7 @@ fn not_in_catalogue(catalogue: &Catalogue, path: &str) -> String {
     let warning = format!(
         "{path} is not in the catalogue: it is sent as given, and its parameters are not checked"
     );
-    let paths = catalogue.endpoints().iter().map(Endpoint::path);
-    match suggest::nearest(path, paths, 1).first() {
+    match suggest::paths(catalogue, path, 1).first() {
         Some(nearest) => format!("{warning} (did you mean {nearest}?)"),
         None => warning,
     }
@@ -197,8 +170,8 @@ fn not_in_catalogue(catalogue: &Catalogue, path: &str) -> String {
 /// goes to, and its body (`null` for a GET).
 fn dry_run(shell: &mut Shell, shape: &Shape, request: &Request) -> Result<(), Failure> {
     // The URL depends on the host and never on the credentials, which a dry run does not
-    // need: a client without them gives the URL a real call would use.
-    let url = shell.client("", "").build()?.url(&request.path);
+    // need, and the client itself is never built.
+    let url = shell.client("", "").url(&request.path)?;
     let printed = json!({
         "method": request.method.as_str(),
         "path": normalise_path(&request.path),
@@ -222,77 +195,33 @@ fn read_body(shell: &mut Shell, data: &str) -> Result<Value, Failure> {
         .map_err(|error| Failure::usage(format!("the request body is not valid JSON: {error}")))
 }
 
-/// Whether the response has the trimmed shape: no envelope, so no `tasks` list.
-fn is_trimmed(response: &Response) -> bool {
-    response.tasks().is_empty() && response.to_raw().get("tasks").is_none()
-}
-
-/// The fields of a trimmed response that describe its task rather than hold its result.
-const SERVICE_FIELDS: [&str; 3] = ["id", "status_code", "status_message"];
-
-/// Prints a trimmed response, which is one task: its result is the response without the
-/// service fields.
-fn print_trimmed(
-    shell: &mut Shell,
-    shape: &Shape,
-    raw: bool,
-    response: Value,
-    elapsed: Duration,
-) -> Result<(), Failure> {
-    let has_result = response.as_object().is_some_and(|fields| {
-        fields
-            .keys()
-            .any(|key| !SERVICE_FIELDS.contains(&key.as_str()))
-    });
-    let summary = Summary {
-        status_code: response["status_code"]
-            .as_u64()
-            .and_then(|code| u32::try_from(code).ok())
-            .unwrap_or_default(),
-        status_message: response["status_message"].as_str().unwrap_or_default(),
-        tasks: 1,
-        failed: 0,
-        items: if has_result { items_of(&response) } else { 0 },
-        cost: None,
-        elapsed,
+/// What failed tasks make of the call: the first task's failure when every task failed,
+/// a partial failure otherwise.
+fn task_failure(first: &Error, failed: usize, tasks: usize) -> Failure {
+    if failed == tasks {
+        return Failure::from(first);
     }
-    .to_string();
-
-    let printed = if raw {
-        response
-    } else {
-        let mut result = match response {
-            Value::Object(fields) => fields,
-            _ => Map::new(),
-        };
-        for field in SERVICE_FIELDS {
-            result.remove(field);
-        }
-        let results = if result.is_empty() {
-            Vec::new()
-        } else {
-            vec![Value::Object(result)]
-        };
-        Value::Array(results)
-    };
-    shape.print(shell, printed)?;
-    shell.note(&summary);
-    Ok(())
-}
-
-/// Whether a task failed. "No search results" is a success with zero rows.
-fn failed(task: &Task) -> bool {
-    !task.is_success() && task.status_code() != Some(NO_RESULTS)
+    let partial = Failure::new(
+        FailureKind::PartialFailure,
+        format!(
+            "{failed} of {tasks} tasks failed; the first: {}",
+            first.message()
+        ),
+    );
+    match first.api_code() {
+        Some(code) => partial.with_api_code(code),
+        None => partial,
+    }
 }
 
 /// The `result` of every task that did not fail, in one array.
-fn unwrapped(response: &Response) -> Value {
+fn results(response: Response) -> Value {
     let mut results = Vec::new();
-    for task in response.tasks().iter().filter(|task| !failed(task)) {
-        match task.result() {
-            Value::Array(items) => results.extend(items.iter().cloned()),
+    for task in response.into_tasks().into_iter().filter(Task::is_success) {
+        match task.into_result() {
+            Value::Array(items) => results.extend(items),
             Value::Null => {}
-            other => results.push(other.clone()),
+            other => results.push(other),
         }
     }
     Value::Array(results)
@@ -306,10 +235,31 @@ struct Summary<'a> {
     status_message: &'a str,
     tasks: usize,
     failed: usize,
+    /// The rows the results hold, as the row formats count them.
     items: usize,
-    /// The actual cost in USD; `None` for a trimmed response, which reports none.
+    /// The actual cost in USD; `None` when the response reports none, as a trimmed one.
     cost: Option<f64>,
     elapsed: Duration,
+}
+
+impl<'a> Summary<'a> {
+    /// The summary of `response`, which took `elapsed`.
+    fn of(response: &'a Response, elapsed: Duration) -> Self {
+        Self {
+            status_code: response.status_code(),
+            status_message: response.status_message(),
+            tasks: response.tasks().len(),
+            failed: response.failed_tasks().count(),
+            items: response
+                .successful_tasks()
+                .filter_map(|task| task.result().as_array())
+                .flatten()
+                .map(output::rows_in)
+                .sum(),
+            cost: response.total_cost(),
+            elapsed,
+        }
+    }
 }
 
 impl fmt::Display for Summary<'_> {
@@ -327,32 +277,13 @@ impl fmt::Display for Summary<'_> {
         write!(f, " · {} · ", counted(self.items, "item"))?;
         match self.cost {
             Some(usd) => write!(f, "{} USD", cost(usd))?,
-            None => f.write_str("cost not in the trimmed response")?,
+            None => f.write_str("no cost reported")?,
         }
         write!(f, " · {:.2} s", self.elapsed.as_secs_f64())
     }
 }
 
-/// How many items a task returned. See [`items_of`].
-fn items_in(task: &Task) -> usize {
-    match task.result() {
-        Value::Array(results) => results.iter().map(items_of).sum(),
-        _ => 0,
-    }
-}
-
-/// How many items one result holds: the length of its `items`, else its `items_count`,
-/// else one for the result itself.
-fn items_of(result: &Value) -> usize {
-    match (&result["items"], &result["items_count"]) {
-        (Value::Array(items), _) => items.len(),
-        (_, count) => count
-            .as_u64()
-            .and_then(|count| usize::try_from(count).ok())
-            .unwrap_or(1),
-    }
-}
-
+/// `count` and `noun`, plural unless the count is one: `1 task`, `0 items`.
 fn counted(count: usize, noun: &str) -> String {
     if count == 1 {
         format!("1 {noun}")

@@ -5,13 +5,21 @@
 //! so neither does `describe`: each parameter's description says it where the API's
 //! documentation does.
 
+use std::fmt::Write as _;
+
 use clap::Args;
 use dataforseo_client::catalogue::{Catalogue, Endpoint, ParameterLocation, family_name};
-use serde_json::{Map, Value};
+use serde_json::{Value, json};
 
 use crate::failure::Failure;
 use crate::shell::Shell;
-use crate::{output, suggest, trimmed};
+use crate::{output, suggest};
+
+/// What the trimmed response changes, for an endpoint that has one.
+const TRIMMED_NOTE: &str = "Generic calls request the trimmed response (the path with .ai \
+                            appended): empty fields are removed, numbers are rounded, no \
+                            cost is reported, and limit and depth default to 10 unless the \
+                            request sets them. --full requests the complete response instead.";
 
 /// How many paths an unknown path's error suggests.
 const SUGGESTIONS: usize = 5;
@@ -31,24 +39,16 @@ pub fn execute(args: DescribeArgs, shell: &mut Shell) -> Result<(), Failure> {
     let endpoint = catalogue
         .get(&args.path)
         .ok_or_else(|| unknown_path(catalogue, &args.path))?;
-    if shell.readable() {
-        shell.write_data(&readable(endpoint))
-    } else {
-        output::data(shell, Value::Object(described(endpoint)))
-    }
+    output::print(shell, || readable(endpoint), || described(endpoint))
 }
 
 /// The failure for a path the catalogue does not hold, with the nearest paths it does.
-pub fn unknown_path(catalogue: &Catalogue, path: &str) -> Failure {
-    let failure = Failure::usage(format!("{path} is not an endpoint in the catalogue"));
-    let paths = catalogue.endpoints().iter().map(Endpoint::path);
-    let nearest = suggest::nearest(path, paths, SUGGESTIONS);
-    let search = "Find endpoints by what they do with `dfs search <phrase>`.";
-    if nearest.is_empty() {
-        failure.with_hint(search)
-    } else {
-        failure.with_hint(format!("Did you mean: {}?\n{search}", nearest.join(", ")))
-    }
+fn unknown_path(catalogue: &Catalogue, path: &str) -> Failure {
+    let nearest = suggest::paths(catalogue, path, SUGGESTIONS);
+    Failure::usage(format!("{path} is not an endpoint in the catalogue")).with_hint(suggest::hint(
+        &nearest,
+        "Find endpoints by what they do with `dfs search <phrase>`.",
+    ))
 }
 
 /// The endpoint as one JSON object.
@@ -57,29 +57,27 @@ pub fn unknown_path(catalogue: &Catalogue, path: &str) -> Failure {
 /// `parameters` are always there; `note` only for an endpoint with a trimmed response.
 /// Each parameter has its `name`, `type` and `description`, the `items` type of an array
 /// whose elements have one, and `in` for a parameter outside the JSON body.
-fn described(endpoint: &Endpoint) -> Map<String, Value> {
-    let parameters = endpoint
+fn described(endpoint: &Endpoint) -> Value {
+    let parameters: Vec<Value> = endpoint
         .parameters()
         .iter()
         .map(|parameter| serde_json::to_value(parameter.as_ref()).unwrap_or(Value::Null))
         .collect();
-    let trimmed = trimmed::applies(endpoint);
-    let mut object = Map::new();
-    object.insert("path".to_owned(), endpoint.path().into());
-    object.insert("method".to_owned(), endpoint.method().as_str().into());
-    object.insert("family".to_owned(), endpoint.family().into());
-    object.insert(
-        "family_name".to_owned(),
-        family_name(endpoint.family()).into(),
-    );
-    object.insert("kind".to_owned(), endpoint.kind().as_str().into());
-    object.insert("description".to_owned(), endpoint.description().into());
-    object.insert("trimmed".to_owned(), trimmed.into());
+    let trimmed = endpoint.has_trimmed_response();
+    let mut described = json!({
+        "path": endpoint.path(),
+        "method": endpoint.method().as_str(),
+        "family": endpoint.family(),
+        "family_name": family_name(endpoint.family()),
+        "kind": endpoint.kind().as_str(),
+        "description": endpoint.description(),
+        "trimmed": trimmed,
+    });
     if trimmed {
-        object.insert("note".to_owned(), trimmed::NOTE.into());
+        described["note"] = TRIMMED_NOTE.into();
     }
-    object.insert("parameters".to_owned(), Value::Array(parameters));
-    object
+    described["parameters"] = parameters.into();
+    described
 }
 
 /// The endpoint for a person: a heading, the description, the note, then each parameter
@@ -96,9 +94,9 @@ fn readable(endpoint: &Endpoint) -> String {
         text.push('\n');
         text.push_str(&indented(endpoint.description(), ""));
     }
-    if trimmed::applies(endpoint) {
+    if endpoint.has_trimmed_response() {
         text.push('\n');
-        text.push_str(trimmed::NOTE);
+        text.push_str(TRIMMED_NOTE);
         text.push('\n');
     }
     if endpoint.parameters().is_empty() {
@@ -109,14 +107,15 @@ fn readable(endpoint: &Endpoint) -> String {
     for parameter in endpoint.parameters() {
         let mut kind = parameter.value_type.to_string();
         if let Some(items) = parameter.items {
-            kind.push_str(&format!(" of {items}"));
+            // Writing to a String cannot fail.
+            let _ = write!(kind, " of {items}");
         }
         match parameter.location {
             ParameterLocation::Body => {}
             ParameterLocation::Path => kind.push_str(", in the path"),
             ParameterLocation::Query => kind.push_str(", in the query string"),
         }
-        text.push_str(&format!("\n  {}  ({kind})\n", parameter.name));
+        let _ = write!(text, "\n  {}  ({kind})\n", parameter.name);
         text.push_str(&indented(&parameter.description, "    "));
     }
     text

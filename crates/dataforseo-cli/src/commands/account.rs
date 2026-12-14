@@ -1,7 +1,7 @@
 //! `dfs account`: the balance and limits of the signed-in account, from DataForSEO's free
 //! account endpoint.
 
-use serde_json::{Map, Value};
+use serde_json::json;
 
 use crate::commands::auth::USER_DATA;
 use crate::credentials;
@@ -23,15 +23,12 @@ pub fn execute(shell: &mut Shell) -> Result<(), Failure> {
         .filter(|account| account.is_object())
         .ok_or_else(|| Failure::unexpected("the account endpoint returned no account data"))?;
 
-    let mut record = Map::new();
-    for (key, value) in [
-        ("login", &account["login"]),
-        ("balance", &account["money"]["balance"]),
-        ("total_deposited", &account["money"]["total"]),
-        ("rate_limits", &account["rates"]["limits"]),
-        ("cost_limits", &account["money"]["limits"]),
-    ] {
-        record.insert(key.to_owned(), Value::clone(value));
-    }
+    let record = json!({
+        "login": account["login"],
+        "balance": account["money"]["balance"],
+        "total_deposited": account["money"]["total"],
+        "rate_limits": account["rates"]["limits"],
+        "cost_limits": account["money"]["limits"],
+    });
     output::record(shell, record)
 }

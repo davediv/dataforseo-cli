@@ -12,17 +12,16 @@
 
 pub mod cli;
 pub mod commands;
-pub mod config;
-pub mod credentials;
+mod config;
+mod credentials;
 pub mod env;
 pub mod exit;
 pub mod failure;
-pub mod output;
-pub mod request;
+mod output;
+mod request;
 pub mod shape;
 pub mod shell;
-pub mod suggest;
-pub mod trimmed;
+mod suggest;
 
 use std::cell::Cell;
 use std::ffi::OsString;

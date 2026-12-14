@@ -29,6 +29,7 @@ strsim.workspace = true
 # One request at a time: the current-thread runtime is all a command needs.
 tokio = { workspace = true, features = ["rt"] }
 toml.workspace = true
+unicode-width.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

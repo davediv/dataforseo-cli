@@ -86,12 +86,48 @@ pub fn normalise_path(path: &str) -> String {
 }
 
 /// The path as the catalogue writes it: no `/` at either end and no `v3/` prefix.
-pub(crate) fn bare_path(path: &str) -> &str {
+pub fn bare_path(path: &str) -> &str {
     let path = path.trim_matches('/');
     match path.strip_prefix("v3") {
         Some("") => "",
         Some(rest) if rest.starts_with('/') => rest.trim_start_matches('/'),
         _ => path,
+    }
+}
+
+/// What a path ends with to request DataForSEO's trimmed response.
+const TRIMMED_SUFFIX: &str = ".ai";
+
+/// The path that requests DataForSEO's trimmed response: `.ai` at the end of the path,
+/// before its query string if it has one, so after a task id that ends the path.
+///
+/// The trimmed response exists for Live and task-result endpoints (see
+/// [`crate::catalogue::Endpoint::has_trimmed_response`]). It costs the same and is smaller:
+/// empty fields removed, numbers rounded, no cost reported, and `limit` and `depth`
+/// defaulting to 10 when the request does not set them.
+///
+/// A path that requests it already is returned as it is.
+pub fn trimmed_path(path: &str) -> String {
+    if is_trimmed_path(path) {
+        return path.to_owned();
+    }
+    match path.split_once('?') {
+        Some((path, query)) => format!("{path}{TRIMMED_SUFFIX}?{query}"),
+        None => format!("{path}{TRIMMED_SUFFIX}"),
+    }
+}
+
+/// Whether `path` requests the trimmed response.
+fn is_trimmed_path(path: &str) -> bool {
+    let path = path.split('?').next().unwrap_or_default();
+    path.trim_end_matches('/').ends_with(TRIMMED_SUFFIX)
+}
+
+/// `path` without the suffix that requests the trimmed response, and whether it had it.
+pub fn untrimmed_path(path: &str) -> (&str, bool) {
+    match path.trim_end_matches('/').strip_suffix(TRIMMED_SUFFIX) {
+        Some(untrimmed) => (untrimmed, true),
+        None => (path, false),
     }
 }
 
@@ -167,6 +203,24 @@ impl ClientBuilder {
         self
     }
 
+    /// The full URL a request for `path` goes to, as [`Client::url`] gives it, without
+    /// building the client.
+    pub fn url(&self, path: &str) -> Result<String, Error> {
+        Ok(format!(
+            "{}{}",
+            self.resolved_base_url()?,
+            normalise_path(path)
+        ))
+    }
+
+    /// The base URL: the override, checked, or else the host's.
+    fn resolved_base_url(&self) -> Result<String, Error> {
+        match &self.base_url {
+            Some(url) => validated_base_url(url),
+            None => Ok(self.host.base_url().to_owned()),
+        }
+    }
+
     /// Sets the total time a request may take. [`DEFAULT_TIMEOUT`] by default.
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
@@ -184,10 +238,7 @@ impl ClientBuilder {
     /// Builds the client. Fails, as [`ErrorKind::Unexpected`], on an invalid base URL or when
     /// the TLS stack cannot be set up.
     pub fn build(self) -> Result<Client, Error> {
-        let base_url = match &self.base_url {
-            Some(url) => validated_base_url(url)?,
-            None => self.host.base_url().to_owned(),
-        };
+        let base_url = self.resolved_base_url()?;
         Ok(Client {
             http: http_client(self.timeout)?,
             host: self.host,
@@ -278,7 +329,12 @@ impl Client {
             elapsed: started.elapsed(),
         });
         let reply = reply?;
-        response::parse(reply.status, reply.content_type.as_deref(), &reply.body)
+        response::parse(
+            reply.status,
+            reply.content_type.as_deref(),
+            &reply.body,
+            is_trimmed_path(path),
+        )
     }
 
     /// Sends the request and reads the whole response.
@@ -387,6 +443,23 @@ mod tests {
         assert_eq!(Host::Production.base_url(), "https://api.dataforseo.com");
         assert_eq!(Host::Sandbox.base_url(), "https://sandbox.dataforseo.com");
         assert_eq!(Host::default(), Host::Production);
+    }
+
+    #[test]
+    fn the_trimmed_suffix_ends_the_path_before_its_query() {
+        assert_eq!(trimmed_path("a/live/b"), "a/live/b.ai");
+        assert_eq!(trimmed_path("a/task_get/b/0123"), "a/task_get/b/0123.ai");
+        assert_eq!(
+            trimmed_path("a/task_get/b/0123?x=1"),
+            "a/task_get/b/0123.ai?x=1"
+        );
+        assert_eq!(trimmed_path("a/task_get/b/0123.ai"), "a/task_get/b/0123.ai");
+        assert_eq!(untrimmed_path("a/live/b.ai"), ("a/live/b", true));
+        assert_eq!(untrimmed_path("a/live/b"), ("a/live/b", false));
+        assert!(is_trimmed_path("a/live/b.ai"));
+        assert!(is_trimmed_path("/v3/a/task_get/b/0123.ai?x=1.ai"));
+        assert!(!is_trimmed_path("a/live/b?x=1.ai"));
+        assert!(!is_trimmed_path("a/live/b"));
     }
 
     #[test]

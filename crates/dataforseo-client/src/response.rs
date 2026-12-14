@@ -1,15 +1,22 @@
 //! The parsed response: the envelope's status and every task, results kept as dynamic JSON.
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::error::{Error, ErrorKind};
+
+/// "No Search Results.": the task ran and found nothing, which is a result, not a failure.
+const NO_RESULTS: u32 = 40102;
+
+/// The fields of a trimmed response that describe its task rather than hold its result.
+const SERVICE_FIELDS: [&str; 3] = ["id", "status_code", "status_message"];
 
 /// Whether a DataForSEO status code means success.
 ///
 /// The API's codes follow HTTP's classes: `20000` ("Ok.") and `20100` ("Task Created.") are
-/// the successes in use, and `40000` and up are failures.
+/// the successes in use, and `40000` and up are failures, but for `40102` ("No Search
+/// Results."): a search that found nothing succeeded, with no rows.
 fn is_success_code(code: u32) -> bool {
-    (20000..30000).contains(&code)
+    (20000..30000).contains(&code) || code == NO_RESULTS
 }
 
 /// A response whose top-level status is a success.
@@ -17,13 +24,22 @@ fn is_success_code(code: u32) -> bool {
 /// Each task carries its own status, and a task can fail while the response as a whole
 /// succeeds, so check [`Response::all_succeeded`], [`Task::error`] or [`Response::check`]
 /// before treating the results as complete.
+///
+/// A trimmed response (see [`crate::trimmed_path`]) has no envelope: it is one task, its
+/// `id`, `status_code` and `status_message` beside the fields of its one result. It is read
+/// as a response holding that task, whose `result` lists the result, and it reports no
+/// cost.
 #[derive(Debug, Clone)]
 pub struct Response {
     http_status: u16,
     status_code: u32,
     /// The envelope as received, with its `tasks` list emptied: the tasks live in `tasks`.
+    /// For a trimmed response, its service fields.
     envelope: Value,
     tasks: Vec<Task>,
+    /// Whether the response came in the trimmed shape, which [`Response::into_raw`] gives
+    /// back.
+    trimmed: bool,
 }
 
 impl Response {
@@ -77,9 +93,13 @@ impl Response {
         self.tasks.iter().all(Task::is_success)
     }
 
-    /// The cost in USD summed over the tasks.
-    pub fn total_cost(&self) -> f64 {
-        self.tasks.iter().map(Task::cost).sum()
+    /// The cost in USD summed over the tasks that report one; `None` when none does, as in
+    /// a trimmed response.
+    pub fn total_cost(&self) -> Option<f64> {
+        self.tasks
+            .iter()
+            .filter_map(Task::cost)
+            .reduce(|total, cost| total + cost)
     }
 
     /// Treats any failed task as an error: returns the first failed task's error.
@@ -103,6 +123,13 @@ impl Response {
 
     /// Like [`Response::to_raw`], without copying.
     pub fn into_raw(self) -> Value {
+        if self.trimmed {
+            return self
+                .tasks
+                .into_iter()
+                .next()
+                .map_or(self.envelope, Task::into_trimmed);
+        }
         let mut envelope = self.envelope;
         if let Some(Value::Array(items)) = envelope.get_mut("tasks") {
             items.extend(self.tasks.into_iter().map(Task::into_raw));
@@ -150,9 +177,9 @@ impl Task {
         message_of(&self.raw)
     }
 
-    /// The task's cost in USD; `0.0` when the API sent none.
-    pub fn cost(&self) -> f64 {
-        self.raw["cost"].as_f64().unwrap_or(0.0)
+    /// The task's cost in USD; `None` when the API sent none.
+    pub fn cost(&self) -> Option<f64> {
+        self.raw["cost"].as_f64()
     }
 
     /// Whether the task succeeded.
@@ -197,15 +224,34 @@ impl Task {
     pub fn into_raw(self) -> Value {
         self.raw
     }
+
+    /// The task in the trimmed response's shape: the fields of its result beside its own.
+    fn into_trimmed(self) -> Value {
+        match self.raw {
+            Value::Object(mut fields) => {
+                if let Some(Value::Array(results)) = fields.shift_remove("result") {
+                    for result in results {
+                        if let Value::Object(result) = result {
+                            fields.extend(result);
+                        }
+                    }
+                }
+                Value::Object(fields)
+            }
+            other => other,
+        }
+    }
 }
 
 /// Parses a response body and checks its top-level status.
 ///
-/// `content_type` only feeds the message of a body that is not JSON.
+/// `content_type` only feeds the message of a body that is not JSON. `trimmed` says the
+/// request asked for the trimmed response, which a body without a `tasks` list then is.
 pub(crate) fn parse(
     http_status: u16,
     content_type: Option<&str>,
     body: &[u8],
+    trimmed: bool,
 ) -> Result<Response, Error> {
     let parsed = serde_json::from_slice::<Value>(body);
     if http_status == 401 {
@@ -214,8 +260,8 @@ pub(crate) fn parse(
     let unexpected =
         |message: &str| Error::new(ErrorKind::Unexpected, message).with_http_status(http_status);
 
-    let mut envelope = match parsed {
-        Ok(envelope @ Value::Object(_)) => envelope,
+    let mut fields = match parsed {
+        Ok(Value::Object(fields)) => fields,
         Ok(_) => return Err(unexpected("the response is JSON but not an envelope")),
         Err(err) => {
             let message = format!(
@@ -226,11 +272,15 @@ pub(crate) fn parse(
             return Err(unexpected(&message).with_source(err));
         }
     };
-    let Some(status_code) = status_code_of(&envelope["status_code"]) else {
+    let Some(status_code) = fields.get("status_code").and_then(status_code_of) else {
         return Err(unexpected("the response carries no top-level status code"));
     };
     if !is_success_code(status_code) {
-        let message = message_or_default(message_of(&envelope), status_code);
+        let message = fields
+            .get("status_message")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let message = message_or_default(message, status_code);
         return Err(Error::from_api_code(status_code, message).with_http_status(http_status));
     }
     if !(200..300).contains(&http_status) {
@@ -239,7 +289,10 @@ pub(crate) fn parse(
         return Err(unexpected(&message).with_api_code(status_code));
     }
 
-    let tasks = match envelope.get_mut("tasks") {
+    if trimmed && !fields.contains_key("tasks") {
+        return Ok(trimmed_response(http_status, status_code, fields));
+    }
+    let tasks = match fields.get_mut("tasks") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(items)) => std::mem::take(items)
             .into_iter()
@@ -255,9 +308,33 @@ pub(crate) fn parse(
     Ok(Response {
         http_status,
         status_code,
-        envelope,
+        envelope: Value::Object(fields),
         tasks,
+        trimmed: false,
     })
+}
+
+/// A trimmed response, read as one task whose `result` lists the response's other fields,
+/// or nothing when it has none.
+fn trimmed_response(http_status: u16, status_code: u32, fields: Map<String, Value>) -> Response {
+    // Split in one pass, so both parts keep the order the fields came in.
+    let (mut task, result): (Map<String, Value>, Map<String, Value>) = fields
+        .into_iter()
+        .partition(|(name, _)| SERVICE_FIELDS.contains(&name.as_str()));
+    let envelope = Value::Object(task.clone());
+    let results = if result.is_empty() {
+        Vec::new()
+    } else {
+        vec![Value::Object(result)]
+    };
+    task.insert("result".to_owned(), Value::Array(results));
+    Response {
+        http_status,
+        status_code,
+        envelope,
+        tasks: vec![Task::from_raw(Value::Object(task))],
+        trimmed: true,
+    }
 }
 
 /// What an HTTP 401 answer is, whatever its body says: rejected credentials. The error keeps
@@ -306,9 +383,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn success_codes_are_the_20000_class() {
+    fn success_codes_are_the_20000_class_and_no_results() {
         assert!(is_success_code(20000));
         assert!(is_success_code(20100));
+        assert!(is_success_code(NO_RESULTS));
         assert!(!is_success_code(40000));
         assert!(!is_success_code(40100));
         assert!(!is_success_code(50000));

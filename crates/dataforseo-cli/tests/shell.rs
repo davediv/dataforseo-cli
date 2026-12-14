@@ -3,53 +3,28 @@
 //! Requests go to a local wiremock server on 127.0.0.1 (or to a closed local port).
 //! Nothing here contacts DataForSEO or spends money.
 
+mod support;
+
 use std::io::{self, Write};
 use std::net::TcpListener;
-use std::sync::{Arc, Mutex};
 
 use clap::Parser;
 use dataforseo_cli::cli::{Cli, Format, GlobalOptions};
-use dataforseo_cli::env::Env;
 use dataforseo_cli::exit::{self, FailureKind};
 use dataforseo_cli::failure::Failure;
 use dataforseo_cli::run;
 use dataforseo_cli::shell::{Io, Shell};
 use dataforseo_client::{Client, ErrorKind};
 use serde_json::{Value, json};
-use wiremock::matchers::{any, method, path};
+use support::{
+    ACCOUNT_PATH, AUTH_TOKEN, Capture, LIVE, LIVE_PATH, LOGIN, PASSWORD, Panicking, json_error, ok,
+    serving, status_envelope, unauthorized,
+};
+use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
-
-const LOGIN: &str = "test-login@example.com";
-const PASSWORD: &str = "s3cret-T3st-Pa55";
-/// `base64("test-login@example.com:s3cret-T3st-Pa55")`, computed outside Rust.
-const AUTH_TOKEN: &str = "dGVzdC1sb2dpbkBleGFtcGxlLmNvbTpzM2NyZXQtVDNzdC1QYTU1";
-const LIVE: &str = "serp/google/organic/live/advanced";
-const LIVE_PATH: &str = "/v3/serp/google/organic/live/advanced";
-const ACCOUNT_PATH: &str = "/v3/appendix/user_data";
 
 /// The start of every ANSI escape sequence.
 const ESCAPE: char = '\u{1b}';
-
-/// A stream that keeps what is written to it.
-#[derive(Clone, Default)]
-struct Capture(Arc<Mutex<Vec<u8>>>);
-
-impl Capture {
-    fn text(&self) -> String {
-        String::from_utf8(self.0.lock().unwrap().clone()).expect("the output is UTF-8")
-    }
-}
-
-impl Write for Capture {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
 
 /// Which of the three streams are terminals.
 #[derive(Clone, Copy)]
@@ -101,24 +76,17 @@ struct Output {
 impl Output {
     fn io(&self, terminals: Terminals, no_color: bool) -> Io {
         Io {
-            stdin: Box::new(io::empty()),
-            stdout: Box::new(self.stdout.clone()),
-            stderr: Box::new(self.stderr.clone()),
             stdin_is_terminal: terminals.stdin,
             stdout_is_terminal: terminals.stdout,
             stderr_is_terminal: terminals.stderr,
             no_color,
-            env: Env::new(),
+            ..Io::new(self.stdout.clone(), self.stderr.clone())
         }
     }
 
-    /// The structured error on stderr: exactly one line, holding one JSON object.
+    /// The structured error on stderr. See [`support::json_error`].
     fn error(&self) -> Value {
-        let stderr = self.stderr.text();
-        assert_eq!(stderr.lines().count(), 1, "{stderr:?}");
-        let error: Value = serde_json::from_str(&stderr).expect("stderr is JSON");
-        assert!(error.is_object(), "{stderr}");
-        error
+        json_error(&self.stderr.text())
     }
 }
 
@@ -144,27 +112,6 @@ fn options(arguments: &[&str]) -> GlobalOptions {
     Cli::try_parse_from(std::iter::once("dfs").chain(arguments.iter().copied()))
         .expect("the arguments parse")
         .global
-}
-
-/// An API response with this top-level status and no tasks.
-fn status_envelope(code: u32, message: &str) -> Value {
-    json!({
-        "version": "0.1.20250101",
-        "status_code": code,
-        "status_message": message,
-        "time": "0 sec.",
-        "cost": 0,
-        "tasks_count": 0,
-        "tasks_error": 0,
-        "tasks": null,
-    })
-}
-
-/// A server that gives every request this answer.
-async fn server_with(answer: ResponseTemplate) -> MockServer {
-    let server = MockServer::start().await;
-    Mock::given(any()).respond_with(answer).mount(&server).await;
-    server
 }
 
 /// A base URL with nothing listening on it.
@@ -194,7 +141,7 @@ async fn failure_at(base_url: &str) -> Failure {
 
 async fn failure_of(status: u16, code: u32, message: &str) -> Failure {
     let answer = ResponseTemplate::new(status).set_body_json(status_envelope(code, message));
-    failure_at(&server_with(answer).await.uri()).await
+    failure_at(&serving(answer).await.uri()).await
 }
 
 // ---------------------------------------------------------------- exit codes
@@ -258,7 +205,7 @@ async fn a_failed_call_exits_with_the_code_of_its_class() {
     }
 
     let page = ResponseTemplate::new(200).set_body_raw("<html>Hello</html>", "text/html");
-    let unexpected = failure_at(&server_with(page).await.uri()).await;
+    let unexpected = failure_at(&serving(page).await.uri()).await;
     assert_eq!(unexpected.exit_code(), 1);
     assert!(!unexpected.is_retryable());
 }
@@ -553,7 +500,7 @@ fn the_shell_knows_what_stdout_is() {
 fn data_goes_to_stdout_and_nothing_else_does() {
     let (mut shell, output) = shell(&[], PIPED);
 
-    writeln!(shell.stdout(), r#"{{"rows":[]}}"#).unwrap();
+    shell.write_data("{\"rows\":[]}\n").unwrap();
     shell.report(&Failure::usage("no such thing"));
 
     assert_eq!(output.stdout.text(), "{\"rows\":[]}\n");
@@ -567,15 +514,12 @@ async fn verbose_logs_each_request_with_its_timing_and_never_the_credentials() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path(LIVE_PATH))
-        .respond_with(ResponseTemplate::new(200).set_body_json(status_envelope(20000, "Ok.")))
+        .respond_with(ok(status_envelope(20000, "Ok.")))
         .mount(&server)
         .await;
     Mock::given(method("GET"))
         .and(path(ACCOUNT_PATH))
-        .respond_with(
-            ResponseTemplate::new(401)
-                .set_body_json(status_envelope(40100, "You are not authorized.")),
-        )
+        .respond_with(unauthorized())
         .mount(&server)
         .await;
     let (shell, output) = shell(&["--verbose"], PIPED);
@@ -645,8 +589,8 @@ async fn verbose_says_when_a_request_got_no_response() {
 
 #[tokio::test]
 async fn without_verbose_no_request_is_logged() {
-    let answer = ResponseTemplate::new(200).set_body_json(status_envelope(20000, "Ok."));
-    let server = server_with(answer).await;
+    let answer = ok(status_envelope(20000, "Ok."));
+    let server = serving(answer).await;
     let (shell, output) = shell(&[], PIPED);
 
     client_of(&shell, &server.uri())
@@ -660,8 +604,8 @@ async fn without_verbose_no_request_is_logged() {
 
 #[tokio::test]
 async fn the_request_log_is_dimmed_on_a_colour_terminal_and_plain_elsewhere() {
-    let answer = ResponseTemplate::new(200).set_body_json(status_envelope(20000, "Ok."));
-    let server = server_with(answer).await;
+    let answer = ok(status_envelope(20000, "Ok."));
+    let server = serving(answer).await;
     let (on_terminal, coloured) = shell(&["--verbose"], TERMINAL);
     let (in_a_pipe, plain) = shell(&["--verbose"], STDERR_PIPED);
 
@@ -685,19 +629,6 @@ struct Failing(io::ErrorKind);
 impl Write for Failing {
     fn write(&mut self, _: &[u8]) -> io::Result<usize> {
         Err(io::Error::new(self.0, "the reader is gone"))
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-/// A stdout whose first write panics.
-struct Panicking;
-
-impl Write for Panicking {
-    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-        panic!("the writer gave up");
     }
 
     fn flush(&mut self) -> io::Result<()> {

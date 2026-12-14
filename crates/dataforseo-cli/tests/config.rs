@@ -3,33 +3,22 @@
 mod support;
 
 use serde_json::{Value, json};
-use support::Dfs;
+use support::{Dfs, TWO_PROFILES};
 
 /// A config file with credentials, a setting and a value from a later version.
-const SIGNED_IN: &str = r#"
-future_setting = "kept"
+fn signed_in() -> String {
+    format!("future_setting = \"kept\"\n{TWO_PROFILES}")
+}
 
-[profiles.default]
-login = "default@example.com"
-password = "default-pw"
-
-[profiles.work]
-login = "work@example.com"
-password = "work-pw"
-"#;
-
-/// Runs `dfs` and checks it succeeded.
-fn ok(dfs: &Dfs, arguments: &[&str]) -> String {
-    let ran = dfs.run(arguments);
-    assert_eq!(ran.code, 0, "dfs {arguments:?}: {}", ran.stderr);
-    ran.stdout
+/// What `dfs` prints on stdout, after checking it succeeded.
+fn stdout_of(dfs: &Dfs, arguments: &[&str]) -> String {
+    dfs.run_ok(arguments).stdout
 }
 
 /// The rows of `dfs config list`, by key.
 fn listed(dfs: &Dfs, arguments: &[&str]) -> Vec<(String, Value)> {
-    let ran = dfs.run(arguments);
-    assert_eq!(ran.code, 0, "{}", ran.stderr);
-    ran.json()
+    dfs.run_ok(arguments)
+        .json()
         .as_array()
         .expect("the list is a JSON array")
         .iter()
@@ -46,13 +35,16 @@ fn a_value_that_is_set_is_the_value_that_is_read() {
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     assert_eq!(ran.stdout, "");
     assert!(ran.stderr.contains("cost-cap"), "{}", ran.stderr);
-    assert_eq!(ok(&dfs, &["config", "get", "cost-cap"]), "2.5\n");
-    ok(&dfs, &["config", "set", "wait-limit", "30"]);
-    assert_eq!(ok(&dfs, &["config", "get", "wait-limit"]), "30\n");
-    ok(&dfs, &["config", "set", "concurrency", "30"]);
-    assert_eq!(ok(&dfs, &["config", "get", "concurrency"]), "30\n");
-    ok(&dfs, &["config", "set", "default-profile", "work"]);
-    assert_eq!(ok(&dfs, &["config", "get", "default-profile"]), "work\n");
+    assert_eq!(stdout_of(&dfs, &["config", "get", "cost-cap"]), "2.5\n");
+    stdout_of(&dfs, &["config", "set", "wait-limit", "30"]);
+    assert_eq!(stdout_of(&dfs, &["config", "get", "wait-limit"]), "30\n");
+    stdout_of(&dfs, &["config", "set", "concurrency", "30"]);
+    assert_eq!(stdout_of(&dfs, &["config", "get", "concurrency"]), "30\n");
+    stdout_of(&dfs, &["config", "set", "default-profile", "work"]);
+    assert_eq!(
+        stdout_of(&dfs, &["config", "get", "default-profile"]),
+        "work\n"
+    );
 }
 
 #[test]
@@ -90,7 +82,7 @@ fn list_shows_every_setting_with_its_default_as_json_when_piped() {
 #[test]
 fn list_shows_what_is_set_beside_the_defaults() {
     let dfs = Dfs::new();
-    ok(&dfs, &["config", "set", "cost-cap", "2.5"]);
+    stdout_of(&dfs, &["config", "set", "cost-cap", "2.5"]);
 
     let rows = listed(&dfs, &["config", "list"]);
 
@@ -102,9 +94,9 @@ fn list_shows_what_is_set_beside_the_defaults() {
 #[test]
 fn on_a_terminal_list_is_aligned_lines() {
     let dfs = Dfs::new().on_terminal();
-    ok(&dfs, &["config", "set", "wait-limit", "30"]);
+    stdout_of(&dfs, &["config", "set", "wait-limit", "30"]);
 
-    let text = ok(&dfs, &["config", "list"]);
+    let text = stdout_of(&dfs, &["config", "list"]);
 
     assert_eq!(
         text,
@@ -120,7 +112,7 @@ fn on_a_terminal_list_is_aligned_lines() {
 #[test]
 fn an_unknown_key_or_an_invalid_value_exits_2_and_changes_nothing() {
     let dfs = Dfs::new();
-    dfs.write_config(SIGNED_IN);
+    dfs.write_config(&signed_in());
     let before = std::fs::read(dfs.config_path()).unwrap();
 
     for arguments in [
@@ -162,9 +154,9 @@ fn an_invalid_value_names_the_setting_and_what_it_takes() {
 #[test]
 fn the_default_location_and_language_belong_to_the_selected_profile() {
     let dfs = Dfs::new();
-    dfs.write_config(SIGNED_IN);
+    dfs.write_config(&signed_in());
 
-    ok(
+    stdout_of(
         &dfs,
         &[
             "--profile",
@@ -175,7 +167,7 @@ fn the_default_location_and_language_belong_to_the_selected_profile() {
             "2840",
         ],
     );
-    ok(
+    stdout_of(
         &dfs,
         &[
             "config",
@@ -201,23 +193,26 @@ fn the_default_location_and_language_belong_to_the_selected_profile() {
     assert!(default.get("default_language").is_none());
 
     assert_eq!(
-        ok(
+        stdout_of(
             &dfs,
             &["config", "get", "default-location", "--profile", "work"]
         ),
         "2840\n"
     );
-    assert_eq!(ok(&dfs, &["config", "get", "default-location"]), "");
+    assert_eq!(stdout_of(&dfs, &["config", "get", "default-location"]), "");
     let work = Dfs::new().var("DATAFORSEO_PROFILE", "work");
     std::fs::copy(dfs.config_path(), work.config_path()).unwrap();
-    assert_eq!(ok(&work, &["config", "get", "default-language"]), "en\n");
+    assert_eq!(
+        stdout_of(&work, &["config", "get", "default-language"]),
+        "en\n"
+    );
 }
 
 #[test]
 fn a_location_can_be_given_by_name() {
     let dfs = Dfs::new();
 
-    ok(
+    stdout_of(
         &dfs,
         &["config", "set", "default-location", "United States"],
     );
@@ -227,7 +222,7 @@ fn a_location_can_be_given_by_name() {
         Some("United States")
     );
     assert_eq!(
-        ok(&dfs, &["config", "get", "default-location"]),
+        stdout_of(&dfs, &["config", "get", "default-location"]),
         "United States\n"
     );
 }
@@ -235,10 +230,10 @@ fn a_location_can_be_given_by_name() {
 #[test]
 fn setting_a_value_keeps_the_rest_of_the_file() {
     let dfs = Dfs::new();
-    dfs.write_config(SIGNED_IN);
+    dfs.write_config(&signed_in());
 
-    ok(&dfs, &["config", "set", "cost-cap", "2.5"]);
-    ok(&dfs, &["config", "set", "default-location", "2840"]);
+    stdout_of(&dfs, &["config", "set", "cost-cap", "2.5"]);
+    stdout_of(&dfs, &["config", "set", "default-location", "2840"]);
 
     let config = dfs.config();
     assert_eq!(config["cost_cap"].as_float(), Some(2.5));
@@ -252,7 +247,7 @@ fn setting_a_value_keeps_the_rest_of_the_file() {
         Some("work@example.com")
     );
     assert_eq!(
-        ok(&dfs, &["auth", "status"]),
+        stdout_of(&dfs, &["auth", "status"]),
         "{\"profile\":\"default\",\"login\":\"default@example.com\",\"source\":\"profile\"}\n"
     );
 }
@@ -263,7 +258,7 @@ fn setting_a_value_keeps_the_file_private() {
     use std::os::unix::fs::PermissionsExt;
 
     let dfs = Dfs::new();
-    ok(&dfs, &["config", "set", "wait-limit", "30"]);
+    stdout_of(&dfs, &["config", "set", "wait-limit", "30"]);
     let mode = |dfs: &Dfs| {
         std::fs::metadata(dfs.config_path())
             .unwrap()
@@ -273,15 +268,15 @@ fn setting_a_value_keeps_the_file_private() {
     };
     assert_eq!(mode(&dfs), 0o600);
 
-    dfs.write_config(SIGNED_IN);
-    ok(&dfs, &["config", "set", "concurrency", "8"]);
+    dfs.write_config(&signed_in());
+    stdout_of(&dfs, &["config", "set", "concurrency", "8"]);
     assert_eq!(mode(&dfs), 0o600);
 }
 
 #[test]
 fn the_configured_default_profile_selects_the_profile() {
     let dfs = Dfs::new();
-    dfs.write_config(SIGNED_IN);
+    dfs.write_config(&signed_in());
 
     let ran = dfs.run(&["config", "set", "default-profile", "work"]);
 
@@ -306,5 +301,8 @@ fn a_default_profile_that_does_not_exist_yet_is_set_with_a_warning() {
         "{}",
         ran.stderr
     );
-    assert_eq!(ok(&dfs, &["config", "get", "default-profile"]), "later\n");
+    assert_eq!(
+        stdout_of(&dfs, &["config", "get", "default-profile"]),
+        "later\n"
+    );
 }

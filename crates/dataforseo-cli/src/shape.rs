@@ -11,11 +11,11 @@ use clap::Args;
 use jaq_core::load::{self, Arena, File, Loader};
 use jaq_core::{Compiler, Ctx, Vars, compile, data};
 use jaq_json::{Num, Val};
+use serde::Deserialize;
 use serde_json::{Map, Number, Value};
 
-use crate::cli::Format;
 use crate::failure::Failure;
-use crate::output;
+use crate::output::{self, RowFormat};
 use crate::shell::Shell;
 
 /// The flags that cut a command's output down.
@@ -32,7 +32,9 @@ pub struct ShapeArgs {
     pub jq: Option<String>,
 }
 
-/// The flags, checked: the fields to keep and the compiled filter.
+/// The flags, checked: the fields to keep and the compiled filter. The default keeps
+/// everything.
+#[derive(Default)]
 pub struct Shape {
     fields: Vec<String>,
     jq: Option<Jq>,
@@ -61,7 +63,7 @@ impl Shape {
             Value::Array(select(value, &self.fields))
         };
         match &self.jq {
-            Some(jq) => jq.run(&value),
+            Some(jq) => jq.run(value),
             None => Ok(vec![value]),
         }
     }
@@ -69,33 +71,25 @@ impl Shape {
     /// Prints `value` cut down, in the format `--format` names.
     ///
     /// JSON prints what [`Shape::apply`] gives, one value after another. The row formats
-    /// print rows: the selected fields, in the order given; the [`output::rows`] of each
-    /// output of the filter; or the rows of the value itself.
+    /// print rows: the selected fields, in the order given, or else the [`output::rows`]
+    /// of what the filter gives, or of the value itself.
     pub fn print(&self, shell: &mut Shell, value: Value) -> Result<(), Failure> {
-        let format = match shell.format() {
-            None | Some(Format::Json) => {
-                for value in self.apply(value)? {
-                    output::json(shell, &value)?;
-                }
-                return Ok(());
+        let Some(format) = RowFormat::of(shell.options().format) else {
+            for value in self.apply(value)? {
+                output::json(shell, &value)?;
             }
-            Some(format) => format,
+            return Ok(());
         };
-        match &self.jq {
-            Some(_) => {
-                let rows = self
-                    .apply(value)?
-                    .into_iter()
-                    .flat_map(output::rows)
-                    .collect();
-                output::print_rows(shell, format, rows, None)
-            }
-            None if !self.fields.is_empty() => {
-                let rows = select(value, &self.fields);
-                output::print_rows(shell, format, rows, Some(&self.fields))
-            }
-            None => output::print_rows(shell, format, output::rows(value), None),
+        if self.jq.is_none() && !self.fields.is_empty() {
+            let rows = select(value, &self.fields);
+            return output::print_rows(shell, format, rows, Some(&self.fields));
         }
+        let rows = self
+            .apply(value)?
+            .into_iter()
+            .flat_map(output::rows)
+            .collect();
+        output::print_rows(shell, format, rows, None)
     }
 }
 
@@ -180,11 +174,10 @@ impl Jq {
     }
 
     /// Runs the filter on `input` and collects its outputs.
-    fn run(&self, input: &Value) -> Result<Vec<Value>, Failure> {
-        let input =
-            jaq_json::read::parse_single(input.to_string().as_bytes()).map_err(|error| {
-                Failure::unexpected(format!("cannot hand the output to the jq filter: {error}"))
-            })?;
+    fn run(&self, input: Value) -> Result<Vec<Value>, Failure> {
+        let input = Val::deserialize(input).map_err(|error| {
+            Failure::unexpected(format!("cannot hand the output to the jq filter: {error}"))
+        })?;
         let ctx = Ctx::<data::JustLut<Val>>::new(&self.filter.lut, Vars::new([]));
         self.filter
             .id

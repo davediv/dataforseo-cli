@@ -1,6 +1,24 @@
 //! "Did you mean" suggestions: the known names nearest to one the user mistyped.
 
+use dataforseo_client::bare_path;
+use dataforseo_client::catalogue::{Catalogue, Endpoint};
 use strsim::levenshtein;
+
+/// The catalogue's paths nearest to `path`, which may be written with `/v3/` and slashes
+/// at either end. See [`nearest`].
+pub fn paths<'a>(catalogue: &'a Catalogue, path: &str, limit: usize) -> Vec<&'a str> {
+    let paths = catalogue.endpoints().iter().map(Endpoint::path);
+    nearest(bare_path(path), paths, limit)
+}
+
+/// A hint that offers the `nearest` names, when there are any, before `help`.
+pub fn hint(nearest: &[&str], help: &str) -> String {
+    if nearest.is_empty() {
+        help.to_owned()
+    } else {
+        format!("Did you mean: {}?\n{help}", nearest.join(", "))
+    }
+}
 
 /// The candidates nearest to `input`, nearest first, at most `limit` of them.
 ///
@@ -14,14 +32,13 @@ pub fn nearest<'a>(
     candidates: impl IntoIterator<Item = &'a str>,
     limit: usize,
 ) -> Vec<&'a str> {
-    let input = input.trim_matches('/');
     let threshold = (input.chars().count() / 3).max(2);
     let mut scored: Vec<(usize, &str)> = candidates
         .into_iter()
         .map(|candidate| (distance(input, candidate), candidate))
         .filter(|&(distance, _)| distance <= threshold)
         .collect();
-    scored.sort_by(|a, b| (a.0, a.1.len(), a.1).cmp(&(b.0, b.1.len(), b.1)));
+    scored.sort_by_key(|&(distance, candidate)| (distance, candidate.len(), candidate));
     scored
         .into_iter()
         .take(limit)
@@ -81,8 +98,24 @@ mod tests {
             ]
         );
         assert_eq!(
-            nearest("/backlinks/anchor/live/", paths, 5),
+            nearest("backlinks/anchor/live", paths, 5),
             ["backlinks/anchors/live"]
         );
+    }
+
+    #[test]
+    fn a_path_is_matched_without_its_v3_prefix_or_slashes() {
+        let catalogue = Catalogue::embedded();
+
+        assert_eq!(
+            paths(catalogue, "/v3/backlinks/anchor/live/", 1),
+            ["backlinks/anchors/live"]
+        );
+    }
+
+    #[test]
+    fn a_hint_offers_the_nearest_names_before_its_help() {
+        assert_eq!(hint(&["a", "b"], "Help."), "Did you mean: a, b?\nHelp.");
+        assert_eq!(hint(&[], "Help."), "Help.");
     }
 }

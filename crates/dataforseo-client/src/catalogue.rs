@@ -332,6 +332,12 @@ impl Endpoint {
         self.kind
     }
 
+    /// Whether the endpoint has DataForSEO's trimmed response (see
+    /// [`crate::trimmed_path`]): Live and task-result endpoints do, but for the Appendix's.
+    pub fn has_trimmed_response(&self) -> bool {
+        matches!(self.kind, Kind::Live | Kind::TaskResult) && self.family() != "appendix"
+    }
+
     /// Whether the endpoint comes from the overlay: the documentation
     /// describes it, and the specification lacks it.
     pub fn is_overlay(&self) -> bool {
@@ -485,6 +491,6 @@ pub fn family_name(family: &str) -> &str {
 }
 
 /// The parameter name in a `{name}` path segment.
-fn placeholder(segment: &str) -> Option<&str> {
+pub fn placeholder(segment: &str) -> Option<&str> {
     segment.strip_prefix('{')?.strip_suffix('}')
 }

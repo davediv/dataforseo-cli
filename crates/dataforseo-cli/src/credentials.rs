@@ -1,14 +1,14 @@
 //! Where a command's credentials come from.
 //!
 //! In order: `DATAFORSEO_LOGIN` and `DATAFORSEO_PASSWORD`, when both are set; then the
-//! selected profile in the config file (see [`Config::selected_profile`]).
+//! profile the config file selects (see [`ConfigFile::open`]).
 
 use std::fmt;
 
 use dataforseo_client::Client;
 
-use crate::config::{Config, ConfigFile};
-use crate::env::{LOGIN_VAR, PASSWORD_VAR};
+use crate::config::ConfigFile;
+use crate::env::{Env, LOGIN_VAR, PASSWORD_VAR};
 use crate::exit::FailureKind;
 use crate::failure::Failure;
 use crate::shell::Shell;
@@ -38,11 +38,6 @@ impl Credentials {
         &self.login
     }
 
-    /// The API password.
-    pub fn password(&self) -> &str {
-        &self.password
-    }
-
     /// Where they were found.
     pub fn source(&self) -> &Source {
         &self.source
@@ -62,21 +57,10 @@ impl fmt::Debug for Credentials {
 /// The credentials of this run, or a credentials failure (exit 3) that says how to provide
 /// them.
 pub fn resolve(shell: &Shell) -> Result<Credentials, Failure> {
-    let env = shell.env();
-    if let (Some(login), Some(password)) = (env.var(LOGIN_VAR), env.var(PASSWORD_VAR)) {
-        return Ok(Credentials {
-            login: login.to_owned(),
-            password: password.to_owned(),
-            source: Source::Environment,
-        });
+    if let Some(credentials) = from_env(shell.env()) {
+        return Ok(credentials);
     }
-    let config = ConfigFile::locate(env)?.load(shell)?;
-    from_profile(shell, &config)
-}
-
-/// The credentials of the selected profile in `config`.
-fn from_profile(shell: &Shell, config: &Config) -> Result<Credentials, Failure> {
-    let name = config.selected_profile(shell);
+    let (_, config, name) = ConfigFile::open(shell)?;
     match config
         .profiles
         .get(&name)
@@ -91,8 +75,17 @@ fn from_profile(shell: &Shell, config: &Config) -> Result<Credentials, Failure> 
     }
 }
 
+/// The credentials the environment sets, when it sets both the login and the password.
+pub fn from_env(env: &Env) -> Option<Credentials> {
+    Some(Credentials {
+        login: env.var(LOGIN_VAR)?.to_owned(),
+        password: env.var(PASSWORD_VAR)?.to_owned(),
+        source: Source::Environment,
+    })
+}
+
 /// The failure of a command that needs credentials and finds none.
-pub fn missing(profile: &str) -> Failure {
+fn missing(profile: &str) -> Failure {
     Failure::new(
         FailureKind::Credentials,
         format!(

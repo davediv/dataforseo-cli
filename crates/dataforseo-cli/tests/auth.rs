@@ -4,27 +4,17 @@ mod support;
 
 use serde_json::json;
 use support::{
-    AUTH_TOKEN, Dfs, LOGIN, PASSWORD, envelope, ok, requests, server_with, unauthorized, user_data,
+    Dfs, LOGIN, PASSWORD, TWO_PROFILES, assert_asked_for_the_account, envelope, ok, requests,
+    server_with, unauthorized, user_data,
 };
 
 const OTHER_LOGIN: &str = "other@example.com";
-
-/// A config file with a default profile and a `work` profile.
-const TWO_PROFILES: &str = r#"
-[profiles.default]
-login = "default@example.com"
-password = "default-pw"
-
-[profiles.work]
-login = "work@example.com"
-password = "work-pw"
-"#;
 
 /// Signs in under `profile` through the mock account endpoint, and checks it worked.
 fn signed_in(profile: &str) -> Dfs {
     let server = server_with(ok(envelope(user_data())));
     let dfs = Dfs::new().server(&server).stdin(&format!("{PASSWORD}\n"));
-    let ran = dfs.run(&[
+    dfs.run_ok(&[
         "auth",
         "login",
         "--login",
@@ -33,7 +23,6 @@ fn signed_in(profile: &str) -> Dfs {
         "--profile",
         profile,
     ]);
-    assert_eq!(ran.code, 0, "{}", ran.stderr);
     dfs
 }
 
@@ -59,14 +48,7 @@ fn login_checks_the_credentials_with_the_account_endpoint_then_saves_the_profile
     assert!(ran.stderr.contains("`test`"), "{}", ran.stderr);
     assert!(!ran.stderr.contains(PASSWORD), "{}", ran.stderr);
 
-    let sent = requests(&server);
-    assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0].method.as_str(), "GET");
-    assert_eq!(sent[0].url.path(), "/v3/appendix/user_data");
-    assert_eq!(
-        sent[0].headers["authorization"],
-        format!("Basic {AUTH_TOKEN}").as_str()
-    );
+    assert_asked_for_the_account(&server);
 
     let config = dfs.config();
     assert_eq!(config["profiles"]["test"]["login"].as_str(), Some(LOGIN));
@@ -222,11 +204,7 @@ fn one_credential_variable_alone_is_not_used() {
 fn the_profile_comes_from_the_flag_then_the_variable_then_the_default() {
     let dfs = Dfs::new().var("DATAFORSEO_PROFILE", "work");
     dfs.write_config(TWO_PROFILES);
-    let profile_of = |dfs: &Dfs, arguments: &[&str]| {
-        let ran = dfs.run(arguments);
-        assert_eq!(ran.code, 0, "{}", ran.stderr);
-        ran.json()
-    };
+    let profile_of = |dfs: &Dfs, arguments: &[&str]| dfs.run_ok(arguments).json();
 
     assert_eq!(
         profile_of(&dfs, &["auth", "status"]),

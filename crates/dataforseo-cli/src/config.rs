@@ -15,7 +15,6 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::env::{CONFIG_DIR_VAR, Env, PROFILE_VAR};
-use crate::exit::FailureKind;
 use crate::failure::Failure;
 use crate::shell::Shell;
 
@@ -107,7 +106,7 @@ impl fmt::Display for Location {
 impl Config {
     /// The profile commands use: the one `--profile` names, else the one
     /// `DATAFORSEO_PROFILE` names, else the configured default, else `default`.
-    pub fn selected_profile(&self, shell: &Shell) -> String {
+    fn selected_profile(&self, shell: &Shell) -> String {
         shell
             .options()
             .profile
@@ -155,9 +154,18 @@ pub struct ConfigFile {
 }
 
 impl ConfigFile {
+    /// The config file of this run, read, and the profile it selects (see
+    /// [`Config::selected_profile`]).
+    pub fn open(shell: &Shell) -> Result<(Self, Config, String), Failure> {
+        let file = Self::locate(shell.env())?;
+        let config = file.load(shell)?;
+        let profile = config.selected_profile(shell);
+        Ok((file, config, profile))
+    }
+
     /// The config file of this environment. Fails when the platform has no per-user
     /// config directory and `DATAFORSEO_CONFIG_DIR` names none.
-    pub fn locate(env: &Env) -> Result<Self, Failure> {
+    fn locate(env: &Env) -> Result<Self, Failure> {
         let dir = env.config_dir().ok_or_else(|| {
             Failure::unexpected("cannot find a config directory for this user").with_hint(format!(
                 "Set {CONFIG_DIR_VAR} to a directory to keep it in."
@@ -176,7 +184,7 @@ impl ConfigFile {
     /// Reads the file. A file that does not exist yet reads as an empty config.
     ///
     /// On Unix it warns, on stderr, when other users can read or change the file.
-    pub fn load(&self, shell: &Shell) -> Result<Config, Failure> {
+    fn load(&self, shell: &Shell) -> Result<Config, Failure> {
         let text = match fs::read_to_string(&self.path) {
             Ok(text) => text,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Config::default()),
@@ -218,10 +226,10 @@ impl ConfigFile {
     }
 
     fn failure(&self, what: &str, error: &std::io::Error) -> Failure {
-        Failure::new(
-            FailureKind::Unexpected,
-            format!("{what} the config file {}: {error}", self.path.display()),
-        )
+        Failure::unexpected(format!(
+            "{what} the config file {}: {error}",
+            self.path.display()
+        ))
     }
 
     /// What to say when users other than the owner can reach the file.

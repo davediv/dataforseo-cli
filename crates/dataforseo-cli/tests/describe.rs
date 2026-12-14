@@ -4,15 +4,12 @@
 mod support;
 
 use serde_json::Value;
-use support::Dfs;
-
-const LIVE: &str = "serp/google/organic/live/advanced";
+use support::{Dfs, LIVE};
 
 /// Describes `path` with nothing configured: no credentials, no server, no config file.
 fn described(path: &str) -> Value {
     let dfs = Dfs::new();
-    let ran = dfs.run(&["describe", path]);
-    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let ran = dfs.run_ok(&["describe", path]);
     assert_eq!(ran.stderr, "");
     assert!(!dfs.config_path().exists());
     ran.json()

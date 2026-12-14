@@ -255,6 +255,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml",
+ "unicode-width",
  "wiremock",
 ]
 
@@ -836,6 +837,7 @@ dependencies = [
  "num-traits",
  "ryu",
  "self_cell",
+ "serde_core",
 ]
 
 [[package]]

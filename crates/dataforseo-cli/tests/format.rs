@@ -4,10 +4,7 @@
 mod support;
 
 use serde_json::{Value, json};
-use support::{Dfs, envelope, ok, server_with, user_data};
-use wiremock::MockServer;
-
-const LIVE: &str = "serp/google/organic/live/advanced";
+use support::{Dfs, LIVE, envelope, no_results, ok, server_with, user_data};
 
 /// A trimmed response with two items: text that CSV must quote, a nested object, a null.
 fn answer() -> Value {
@@ -34,20 +31,13 @@ fn answer() -> Value {
     })
 }
 
-/// A trimmed response with no search results.
-fn no_results() -> Value {
-    json!({"id": "x", "status_code": 40102, "status_message": "No Search Results."})
-}
-
 /// Runs `dfs api LIVE keyword=x` with these arguments against a server giving `answer`,
 /// and returns stdout, after checking the run succeeded.
 fn printed(dfs: Dfs, answer: Value, arguments: &[&str]) -> String {
-    let server: MockServer = server_with(ok(answer));
+    let server = server_with(ok(answer));
     let mut all = vec!["api", LIVE, "keyword=x"];
     all.extend_from_slice(arguments);
-    let ran = dfs.signed_in_by_env().server(&server).run(&all);
-    assert_eq!(ran.code, 0, "{all:?}: {}", ran.stderr);
-    ran.stdout
+    dfs.signed_in_by_env().server(&server).run_ok(&all).stdout
 }
 
 fn piped(arguments: &[&str]) -> String {

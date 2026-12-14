@@ -20,16 +20,16 @@ bytes = "1.10"
 clap = { version = "4.6", features = ["derive"] }
 # The platform's per-user config directory, where the config file lives.
 dirs = "7.0"
+# The built-in jq filter of `--jq`: the interpreter, jq's standard library, and its
+# JSON values. No external jq is needed.
+jaq-core = "3.1"
+jaq-json = { version = "2.0", features = ["serde"] }
+jaq-std = "3.0"
 # HTTP over rustls only (no OpenSSL). `rustls-no-provider` keeps aws-lc out of
 # the build; the client installs the ring provider below. HTTP/1.1 only, no
 # system proxy lookup, no charset decoding: the API needs none of them.
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
-# The built-in jq filter of `--jq`: the interpreter, jq's standard library, and its
-# JSON values. No external jq is needed.
-jaq-core = "3.1"
-jaq-json = "2.0"
-jaq-std = "3.0"
 # The hidden password prompt of `dfs auth login`.
 rpassword = "7.5"
 # Pseudo-terminals in tests, to run `dfs` the way a person does. Already in the build.
@@ -46,6 +46,9 @@ tempfile = "3.27"
 tokio = "1.54"
 # The config file.
 toml = "1.2"
+# How many terminal columns text takes, so a table lines up with wide characters such as
+# CJK. The catalogue generator's tools build it already.
+unicode-width = { version = "0.2", default-features = false }
 wiremock = "0.6"
 
 # Lint settings for every crate in the workspace. CI denies warnings, so a

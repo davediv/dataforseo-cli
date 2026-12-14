@@ -37,11 +37,6 @@ pub struct Env {
 }
 
 impl Env {
-    /// An environment with no variables set and no config directory.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// The process's own environment.
     ///
     /// The config directory is [`CONFIG_DIR_VAR`] when it is set, and otherwise

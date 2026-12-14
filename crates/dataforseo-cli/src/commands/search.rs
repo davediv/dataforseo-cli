@@ -7,9 +7,12 @@
 //! path scores extra. Equal scores go to the endpoint that answers at once (Live) before
 //! the queued and reference ones, then to the shorter path.
 
+use std::cmp::Reverse;
+use std::fmt::Write as _;
+
 use clap::Args;
 use dataforseo_client::catalogue::{Catalogue, Endpoint, Kind};
-use serde_json::{Map, Value};
+use serde_json::{Value, json};
 
 use crate::failure::Failure;
 use crate::output;
@@ -35,49 +38,51 @@ pub fn execute(args: SearchArgs, shell: &mut Shell) -> Result<(), Failure> {
     let phrase = args.phrase.join(" ");
     let limit = usize::try_from(args.limit).unwrap_or(usize::MAX);
     let found = search(Catalogue::embedded(), &phrase, limit);
-    if !shell.readable() {
-        let rows = found
-            .iter()
-            .map(|endpoint| Value::Object(row(endpoint)))
-            .collect();
-        return output::data(shell, Value::Array(rows));
-    }
-    if found.is_empty() {
+    if found.is_empty() && shell.readable() {
         shell.note(&format!("No endpoint matches \"{phrase}\"."));
         return Ok(());
     }
-    let mut text = String::new();
-    for endpoint in found {
-        text.push_str(&format!(
-            "{}  ({})\n    {}\n",
-            endpoint.path(),
-            endpoint.kind(),
-            summary(endpoint.description())
-        ));
-    }
-    shell.write_data(&text)
+    let readable = || {
+        let mut text = String::new();
+        for endpoint in &found {
+            // Writing to a String cannot fail.
+            let _ = write!(
+                text,
+                "{}  ({})\n    {}\n",
+                endpoint.path(),
+                endpoint.kind(),
+                summary(endpoint.description())
+            );
+        }
+        text
+    };
+    let data = || Value::Array(found.iter().map(|endpoint| row(endpoint)).collect());
+    output::print(shell, readable, data)
 }
 
 /// The endpoints that match `phrase`, best first, at most `limit` of them.
-pub fn search<'a>(catalogue: &'a Catalogue, phrase: &str, limit: usize) -> Vec<&'a Endpoint> {
+fn search<'a>(catalogue: &'a Catalogue, phrase: &str, limit: usize) -> Vec<&'a Endpoint> {
     let terms: Vec<String> = words(phrase).collect();
     if terms.is_empty() {
         return Vec::new();
     }
+    let joined = terms.join("_");
     let mut scored: Vec<(u32, usize, &Endpoint)> = catalogue
         .endpoints()
         .iter()
         .filter_map(|endpoint| {
-            let (points, matched) = score(&terms, endpoint)?;
+            let (points, matched) = score(&terms, &joined, endpoint)?;
             Some((points, matched, endpoint))
         })
         .collect();
-    scored.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then(b.1.cmp(&a.1))
-            .then(kind_rank(a.2.kind()).cmp(&kind_rank(b.2.kind())))
-            .then(a.2.path().len().cmp(&b.2.path().len()))
-            .then(a.2.path().cmp(b.2.path()))
+    scored.sort_by_key(|&(points, matched, endpoint)| {
+        (
+            Reverse(points),
+            Reverse(matched),
+            kind_rank(endpoint.kind()),
+            endpoint.path().len(),
+            endpoint.path(),
+        )
     });
     scored
         .into_iter()
@@ -87,31 +92,41 @@ pub fn search<'a>(catalogue: &'a Catalogue, phrase: &str, limit: usize) -> Vec<&
 }
 
 /// How well an endpoint matches the terms: its points and how many terms it holds. `None`
-/// when it holds none.
-fn score(terms: &[String], endpoint: &Endpoint) -> Option<(u32, usize)> {
+/// when it holds none. `joined` is the terms joined by `_`, which earns more where the
+/// path holds them in that order.
+fn score(terms: &[String], joined: &str, endpoint: &Endpoint) -> Option<(u32, usize)> {
     let path: Vec<String> = words(endpoint.path()).collect();
-    let description: Vec<String> = words(endpoint.description()).collect();
     let mut points = 0;
     let mut matched = 0;
+    let mut unfound = Vec::new();
     for term in terms {
         let found = if path.contains(term) {
             3
         } else if path.iter().any(|word| word.starts_with(term.as_str())) {
             2
-        } else if description.contains(term) {
-            1
         } else {
-            0
+            unfound.push(term);
+            continue;
         };
-        if found > 0 {
-            points += found;
-            matched += 1;
+        points += found;
+        matched += 1;
+    }
+    // The description is read only for the terms the path lacks, and only as far as it
+    // needs to be.
+    for word in words(endpoint.description()) {
+        if unfound.is_empty() {
+            break;
         }
+        let before = unfound.len();
+        unfound.retain(|term| **term != word);
+        let found = before - unfound.len();
+        points += u32::try_from(found).unwrap_or(u32::MAX);
+        matched += found;
     }
     if matched == 0 {
         return None;
     }
-    if terms.len() > 1 && path.join("_").contains(&terms.join("_")) {
+    if terms.len() > 1 && path.join("_").contains(joined) {
         points += 2;
     }
     Some((points, matched))
@@ -122,15 +137,15 @@ fn score(terms: &[String], endpoint: &Endpoint) -> Option<(u32, usize)> {
 fn words(text: &str) -> impl Iterator<Item = String> + '_ {
     text.split(|c: char| !c.is_alphanumeric())
         .filter(|word| !word.is_empty())
-        .map(|word| stem(&word.to_lowercase()))
+        .map(|word| stem(word.to_lowercase()))
 }
 
 /// A word without its plural `s`: `anchors` is `anchor`, while `address` and `is` stay.
-fn stem(word: &str) -> String {
-    match word.strip_suffix('s') {
-        Some(stem) if word.len() > 3 && !stem.ends_with('s') => stem.to_owned(),
-        _ => word.to_owned(),
+fn stem(mut word: String) -> String {
+    if word.len() > 3 && word.ends_with('s') && !word.ends_with("ss") {
+        word.pop();
     }
+    word
 }
 
 /// The order of kinds among equal scores: what answers at once first.
@@ -146,16 +161,13 @@ fn kind_rank(kind: Kind) -> u8 {
 }
 
 /// One result: the endpoint's path, family, kind and a one-line description.
-fn row(endpoint: &Endpoint) -> Map<String, Value> {
-    let mut row = Map::new();
-    row.insert("path".to_owned(), endpoint.path().into());
-    row.insert("family".to_owned(), endpoint.family().into());
-    row.insert("kind".to_owned(), endpoint.kind().as_str().into());
-    row.insert(
-        "description".to_owned(),
-        summary(endpoint.description()).into(),
-    );
-    row
+fn row(endpoint: &Endpoint) -> Value {
+    json!({
+        "path": endpoint.path(),
+        "family": endpoint.family(),
+        "kind": endpoint.kind().as_str(),
+        "description": summary(endpoint.description()),
+    })
 }
 
 /// A description in one line: its first sentence, cut to [`SUMMARY_LENGTH`] characters.
@@ -175,10 +187,10 @@ mod tests {
 
     #[test]
     fn a_plural_s_is_dropped_from_words_long_enough_to_have_one() {
-        assert_eq!(stem("anchors"), "anchor");
-        assert_eq!(stem("keywords"), "keyword");
-        assert_eq!(stem("address"), "address");
-        assert_eq!(stem("ads"), "ads");
+        assert_eq!(stem("anchors".to_owned()), "anchor");
+        assert_eq!(stem("keywords".to_owned()), "keyword");
+        assert_eq!(stem("address".to_owned()), "address");
+        assert_eq!(stem("ads".to_owned()), "ads");
     }
 
     #[test]

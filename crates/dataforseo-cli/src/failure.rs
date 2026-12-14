@@ -1,7 +1,7 @@
 //! A failed command: what stderr says about it, and the code the process exits with.
 
 use std::any::Any;
-use std::fmt;
+use std::fmt::{self, Write as _};
 
 use serde_json::{Map, Value};
 
@@ -52,7 +52,8 @@ impl Failure {
             .unwrap_or("no message");
         let mut message = format!("dfs stopped on an internal error: {cause}");
         if let Some(location) = location {
-            message.push_str(&format!(" (at {location})"));
+            // Writing to a String cannot fail.
+            let _ = write!(message, " (at {location})");
         }
         Self::unexpected(message).with_hint(concat!(
             "This is a bug. Please report it at ",

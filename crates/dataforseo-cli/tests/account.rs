@@ -4,7 +4,8 @@ mod support;
 
 use serde_json::json;
 use support::{
-    AUTH_TOKEN, Dfs, LOGIN, envelope, ok, requests, server_with, unauthorized, user_data,
+    Dfs, LOGIN, assert_asked_for_the_account, envelope, ok, requests, server_with, unauthorized,
+    user_data,
 };
 
 #[test]
@@ -27,15 +28,7 @@ fn account_asks_the_account_endpoint_and_prints_the_balance_and_limits_as_json()
     );
     assert_eq!(ran.stdout.lines().count(), 1, "piped JSON is one line");
 
-    let sent = requests(&server);
-    assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0].method.as_str(), "GET");
-    assert_eq!(sent[0].url.path(), "/v3/appendix/user_data");
-    assert!(sent[0].body.is_empty());
-    assert_eq!(
-        sent[0].headers["authorization"],
-        format!("Basic {AUTH_TOKEN}").as_str()
-    );
+    assert_asked_for_the_account(&server);
 }
 
 #[test]
@@ -69,13 +62,9 @@ fn account_uses_the_profile_when_the_environment_has_no_credentials() {
         support::PASSWORD
     ));
 
-    let ran = dfs.run(&["account"]);
+    dfs.run_ok(&["account"]);
 
-    assert_eq!(ran.code, 0, "{}", ran.stderr);
-    assert_eq!(
-        requests(&server)[0].headers["authorization"],
-        format!("Basic {AUTH_TOKEN}").as_str()
-    );
+    assert_asked_for_the_account(&server);
 }
 
 #[test]

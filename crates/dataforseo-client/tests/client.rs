@@ -441,9 +441,65 @@ async fn cost_is_per_task_and_summed() {
         .await
         .expect("the call succeeds");
 
-    let costs: Vec<f64> = response.tasks().iter().map(|t| t.cost()).collect();
-    assert_eq!(costs, [0.0025, 0.0006, 0.0]);
-    assert!((response.total_cost() - 0.0031).abs() < 1e-12);
+    let costs: Vec<Option<f64>> = response.tasks().iter().map(|t| t.cost()).collect();
+    assert_eq!(costs, [Some(0.0025), Some(0.0006), None]);
+    let total = response.total_cost().expect("the tasks report their cost");
+    assert!((total - 0.0031).abs() < 1e-12);
+}
+
+#[tokio::test]
+async fn a_trimmed_response_is_one_task_and_comes_back_as_it_was_sent() {
+    let body = json!({
+        "id": "t1",
+        "status_code": 20000,
+        "status_message": "Ok.",
+        "keyword": "rust",
+        "items": [{"rank": 1}],
+    });
+    let server = server_answering(200, body.clone()).await;
+
+    let response = client(&server)
+        .get(&format!("{LIVE}.ai"))
+        .await
+        .expect("the call succeeds");
+
+    assert_eq!(response.tasks().len(), 1);
+    let task = &response.tasks()[0];
+    assert!(task.is_success());
+    assert_eq!(task.id(), Some("t1"));
+    assert_eq!(
+        task.result().to_string(),
+        json!([{"keyword": "rust", "items": [{"rank": 1}]}]).to_string()
+    );
+    assert_eq!(response.status_message(), "Ok.");
+    assert_eq!(response.total_cost(), None);
+    // As sent, in the order sent: `Value` equality alone would not see the order.
+    assert_eq!(response.into_raw().to_string(), body.to_string());
+}
+
+#[tokio::test]
+async fn a_trimmed_search_with_no_results_succeeds_with_no_result() {
+    let body = json!({"id": "t1", "status_code": 40102, "status_message": "No Search Results."});
+    let server = server_answering(200, body.clone()).await;
+
+    let response = client(&server)
+        .get(&format!("{LIVE}.ai?x=1"))
+        .await
+        .expect("no results is a success");
+
+    assert!(response.all_succeeded());
+    assert_eq!(response.tasks()[0].result(), &json!([]));
+    assert_eq!(response.into_raw(), body);
+}
+
+#[tokio::test]
+async fn a_body_without_tasks_is_one_task_only_when_the_trimmed_response_was_asked_for() {
+    let body = json!({"status_code": 20000, "status_message": "Ok.", "items": []});
+    let server = server_answering(200, body).await;
+
+    let response = client(&server).get(LIVE).await.expect("the call succeeds");
+
+    assert!(response.tasks().is_empty());
 }
 
 #[tokio::test]
@@ -492,7 +548,7 @@ async fn absent_or_null_tasks_give_an_empty_list() {
 
         assert!(response.tasks().is_empty());
         assert!(response.all_succeeded());
-        assert_eq!(response.total_cost(), 0.0);
+        assert_eq!(response.total_cost(), None);
     }
 }
 

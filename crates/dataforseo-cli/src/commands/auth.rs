@@ -1,11 +1,12 @@
 //! `dfs auth`: sign in, show who is signed in, and sign out.
 
 use clap::{Args, Subcommand};
-use serde_json::{Map, Value};
+use serde_json::{Value, json};
 
 use crate::config::ConfigFile;
 use crate::credentials::{self, Source};
 use crate::env::{LOGIN_VAR, PASSWORD_VAR};
+use crate::exit::FailureKind;
 use crate::failure::Failure;
 use crate::output;
 use crate::shell::Shell;
@@ -66,9 +67,7 @@ fn login(args: LoginArgs, shell: &mut Shell) -> Result<(), Failure> {
              asked for it.",
         ));
     }
-    let file = ConfigFile::locate(shell.env())?;
-    let mut config = file.load(shell)?;
-    let profile = config.selected_profile(shell);
+    let (file, mut config, profile) = ConfigFile::open(shell)?;
     let can_ask = shell.can_prompt();
 
     let login = match args.login {
@@ -83,8 +82,7 @@ fn login(args: LoginArgs, shell: &mut Shell) -> Result<(), Failure> {
         let text = shell.read_stdin()?;
         text.lines().next().unwrap_or_default().to_owned()
     } else if can_ask {
-        rpassword::prompt_password("API password: ")
-            .map_err(|error| Failure::usage(format!("cannot read the password: {error}")))?
+        shell.ask_secret("API password: ")?
     } else {
         return Err(
             Failure::usage("there is no terminal to ask for the password on")
@@ -120,7 +118,7 @@ fn verify(shell: &Shell, login: &str, password: &str) -> Result<(), Failure> {
     checked.map_err(|error| {
         let failure = Failure::from(&error);
         match failure.kind() {
-            crate::exit::FailureKind::Credentials => failure.with_hint(
+            FailureKind::Credentials => failure.with_hint(
                 "Nothing was saved. The API password is not the account's password: both the \
                  API login and the API password are on the API Access page of the DataForSEO \
                  dashboard.",
@@ -136,17 +134,12 @@ fn status(shell: &mut Shell) -> Result<(), Failure> {
         Source::Environment => (Value::Null, "environment"),
         Source::Profile(name) => (Value::from(name.as_str()), "profile"),
     };
-    let mut record = Map::new();
-    record.insert("profile".to_owned(), profile);
-    record.insert("login".to_owned(), credentials.login().into());
-    record.insert("source".to_owned(), source.into());
+    let record = json!({"profile": profile, "login": credentials.login(), "source": source});
     output::record(shell, record)
 }
 
 fn logout(shell: &mut Shell) -> Result<(), Failure> {
-    let file = ConfigFile::locate(shell.env())?;
-    let mut config = file.load(shell)?;
-    let name = config.selected_profile(shell);
+    let (file, mut config, name) = ConfigFile::open(shell)?;
     let removed = match config.profiles.get_mut(&name) {
         Some(profile) if profile.login.is_some() || profile.password.is_some() => {
             profile.login = None;
@@ -166,8 +159,7 @@ fn logout(shell: &mut Shell) -> Result<(), Failure> {
             "Profile `{name}` holds no credentials: nothing to remove."
         ));
     }
-    let env = shell.env();
-    if env.var(LOGIN_VAR).is_some() && env.var(PASSWORD_VAR).is_some() {
+    if credentials::from_env(shell.env()).is_some() {
         shell.note(&format!(
             "{LOGIN_VAR} and {PASSWORD_VAR} are still set, and commands still use them."
         ));

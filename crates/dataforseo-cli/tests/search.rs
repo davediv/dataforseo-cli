@@ -11,8 +11,7 @@ fn found(arguments: &[&str]) -> Vec<Value> {
     let dfs = Dfs::new();
     let mut all = vec!["search"];
     all.extend_from_slice(arguments);
-    let ran = dfs.run(&all);
-    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let ran = dfs.run_ok(&all);
     assert!(!dfs.config_path().exists());
     ran.json()
         .as_array()

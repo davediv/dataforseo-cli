@@ -9,11 +9,12 @@
 //! otherwise. A POST body is a list holding one task object. A whole body can be given
 //! instead, and is sent as it is.
 
-use dataforseo_client::catalogue::{Endpoint, ParameterLocation, ParameterType};
-use dataforseo_client::{Method, normalise_path};
+use dataforseo_client::catalogue::{Endpoint, ParameterLocation, ParameterType, placeholder};
+use dataforseo_client::{Method, bare_path};
 use serde_json::{Map, Number, Value};
 
 use crate::failure::Failure;
+use crate::output::text_of;
 use crate::suggest;
 
 /// How many names an unknown parameter's error suggests.
@@ -62,29 +63,12 @@ pub fn build(
         None => Method::Get,
     });
 
-    let mut path = bare(path);
+    let mut path = bare_path(path).to_owned();
     let mut query = Vec::new();
     let mut task = Map::new();
     for argument in &arguments {
-        let Some(endpoint) = endpoint else {
-            match method {
-                Method::Post => {
-                    task.insert(argument.name.to_owned(), inferred(argument.value));
-                }
-                Method::Get => query.push(pair(argument.name, argument.value)),
-            }
-            continue;
-        };
-        let Some(parameter) = endpoint.parameter(argument.name) else {
-            return Err(unknown_parameter(endpoint, argument.name));
-        };
-        let value = coerced(
-            argument.name,
-            parameter.value_type,
-            parameter.items,
-            argument.value,
-        )?;
-        match parameter.location {
+        let (location, value) = placed(endpoint, method, argument)?;
+        match location {
             ParameterLocation::Body => {
                 task.insert(argument.name.to_owned(), value);
             }
@@ -92,12 +76,8 @@ pub fn build(
             ParameterLocation::Query => query.push(pair(argument.name, &text_of(&value))),
         }
     }
-    if let Some(name) = placeholder_in(&path) {
-        return Err(
-            Failure::usage(format!("the path needs a value for {{{name}}}")).with_hint(format!(
-                "Give it as {name}=<value>, or write it in the path."
-            )),
-        );
+    if let Some(name) = path.split('/').find_map(placeholder) {
+        return Err(missing_path_value(name));
     }
     let body = match method {
         Method::Post => Some(body.unwrap_or_else(|| Value::Array(vec![Value::Object(task)]))),
@@ -116,9 +96,36 @@ pub fn build(
         Method::Get => None,
     };
     if !query.is_empty() {
-        path = format!("{path}?{}", query.join("&"));
+        let separator = if path.contains('?') { '&' } else { '?' };
+        path = format!("{path}{separator}{}", query.join("&"));
     }
     Ok(Request { method, path, body })
+}
+
+/// Where an argument goes, and its value. On an endpoint in the catalogue, where the
+/// catalogue puts it, converted to its type. Otherwise into the body of a POST, read as
+/// JSON where it can be, and into the query string of a GET, as it is.
+fn placed(
+    endpoint: Option<&Endpoint>,
+    method: Method,
+    argument: &Argument<'_>,
+) -> Result<(ParameterLocation, Value), Failure> {
+    let Some(endpoint) = endpoint else {
+        return Ok(match method {
+            Method::Post => (ParameterLocation::Body, inferred(argument.value)),
+            Method::Get => (ParameterLocation::Query, argument.value.into()),
+        });
+    };
+    let Some(parameter) = endpoint.parameter(argument.name) else {
+        return Err(unknown_parameter(endpoint, argument.name));
+    };
+    let value = coerced(
+        argument.name,
+        parameter.value_type,
+        parameter.items,
+        argument.value,
+    )?;
+    Ok((parameter.location, value))
 }
 
 /// The failure for a name that is not one of the endpoint's parameters, with the nearest
@@ -135,11 +142,7 @@ fn unknown_parameter(endpoint: &Endpoint, name: &str) -> Failure {
          is not checked.",
         endpoint.path()
     );
-    if nearest.is_empty() {
-        failure.with_hint(help)
-    } else {
-        failure.with_hint(format!("Did you mean: {}?\n{help}", nearest.join(", ")))
-    }
+    failure.with_hint(suggest::hint(&nearest, &help))
 }
 
 /// Splits each `name=value` argument at its first `=`. A name may be given once.
@@ -170,7 +173,7 @@ fn split(parameters: &[String]) -> Result<Vec<Argument<'_>>, Failure> {
 ///
 /// An array takes a JSON array, or values separated by commas, each converted to the
 /// array's element type. An object takes a JSON object.
-pub fn coerced(
+fn coerced(
     name: &str,
     value_type: ParameterType,
     items: Option<ParameterType>,
@@ -220,7 +223,7 @@ pub fn coerced(
 
 /// A value for a parameter the catalogue does not know: JSON when it reads as JSON, such
 /// as `2840`, `true` or `["a","b"]`, and text otherwise.
-pub fn inferred(value: &str) -> Value {
+fn inferred(value: &str) -> Value {
     serde_json::from_str(value.trim()).unwrap_or_else(|_| value.into())
 }
 
@@ -236,15 +239,6 @@ fn described(value_type: ParameterType) -> &'static str {
     }
 }
 
-/// The path as the catalogue writes it: no `/` at either end and no `v3/` prefix.
-fn bare(path: &str) -> String {
-    let normalised = normalise_path(path);
-    normalised
-        .strip_prefix("/v3/")
-        .unwrap_or(&normalised)
-        .to_owned()
-}
-
 /// A `name=value` pair of a query string, both percent-encoded.
 fn pair(name: &str, value: &str) -> String {
     format!("{}={}", encoded(name), encoded(value))
@@ -252,6 +246,9 @@ fn pair(name: &str, value: &str) -> String {
 
 /// Fills the `{name}` segment of `path` with `value`.
 fn fill(path: &mut String, name: &str, value: &str) -> Result<(), Failure> {
+    if value.is_empty() {
+        return Err(missing_path_value(name));
+    }
     let segment = format!("{{{name}}}");
     if !path.contains(&segment) {
         return Err(Failure::usage(format!(
@@ -266,28 +263,24 @@ fn fill(path: &mut String, name: &str, value: &str) -> Result<(), Failure> {
     Ok(())
 }
 
-/// The name in the first `{name}` segment left in `path`.
-fn placeholder_in(path: &str) -> Option<&str> {
-    path.split('/')
-        .find_map(|segment| segment.strip_prefix('{')?.strip_suffix('}'))
-}
-
-/// A value as it goes into a URL: text as it is, anything else as JSON.
-fn text_of(value: &Value) -> String {
-    match value {
-        Value::String(text) => text.clone(),
-        other => other.to_string(),
-    }
+/// The failure for a `{name}` segment of the path left without a value.
+fn missing_path_value(name: &str) -> Failure {
+    Failure::usage(format!("the path needs a value for {{{name}}}")).with_hint(format!(
+        "Give it as {name}=<value>, or write it in the path."
+    ))
 }
 
 /// Percent-encodes everything but the characters a URL never needs encoded.
 fn encoded(text: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut encoded = String::with_capacity(text.len());
     for byte in text.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
             encoded.push(char::from(byte));
         } else {
-            encoded.push_str(&format!("%{byte:02X}"));
+            encoded.push('%');
+            encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+            encoded.push(char::from(HEX[usize::from(byte & 0xF)]));
         }
     }
     encoded
@@ -371,12 +364,5 @@ mod tests {
     fn url_parts_are_percent_encoded() {
         assert_eq!(encoded("a b/c?d=e&f"), "a%20b%2Fc%3Fd%3De%26f");
         assert_eq!(encoded("1234-abcd_x.y~z"), "1234-abcd_x.y~z");
-    }
-
-    #[test]
-    fn the_v3_prefix_and_slashes_are_dropped_from_the_path() {
-        assert_eq!(bare("/v3/serp/google/"), "serp/google");
-        assert_eq!(bare("serp/google"), "serp/google");
-        assert_eq!(bare("v3x/a"), "v3x/a");
     }
 }

@@ -9,7 +9,7 @@
 
 use std::future::Future;
 use std::io::{self, Cursor, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use dataforseo_cli::env::Env;
@@ -19,6 +19,23 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use wiremock::matchers::any;
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+/// The Live SERP endpoint most tests call, and the path it is requested at.
+pub const LIVE: &str = "serp/google/organic/live/advanced";
+pub const LIVE_PATH: &str = "/v3/serp/google/organic/live/advanced";
+/// The path of the free account endpoint.
+pub const ACCOUNT_PATH: &str = "/v3/appendix/user_data";
+
+/// A config file with a default profile and a `work` profile.
+pub const TWO_PROFILES: &str = r#"
+[profiles.default]
+login = "default@example.com"
+password = "default-pw"
+
+[profiles.work]
+login = "work@example.com"
+password = "work-pw"
+"#;
 
 pub const LOGIN: &str = "test-login@example.com";
 pub const PASSWORD: &str = "s3cret-T3st-Pa55";
@@ -39,6 +56,19 @@ impl Write for Capture {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.0.lock().unwrap().extend_from_slice(bytes);
         Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A stdout that panics when it is written to, as a bug in a command would.
+pub struct Panicking;
+
+impl Write for Panicking {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+        panic!("the writer gave up");
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -107,10 +137,6 @@ impl Dfs {
         self
     }
 
-    pub fn config_dir(&self) -> &Path {
-        self.config.path()
-    }
-
     pub fn config_path(&self) -> PathBuf {
         self.config.path().join("config.toml")
     }
@@ -132,11 +158,18 @@ impl Dfs {
         toml::from_str(&text).expect("the config file is TOML")
     }
 
+    /// Runs `dfs` with these arguments, and checks that it succeeded.
+    pub fn run_ok(&self, arguments: &[&str]) -> Ran {
+        let ran = self.run(arguments);
+        assert_eq!(ran.code, 0, "dfs {arguments:?}: {}", ran.stderr);
+        ran
+    }
+
     /// Runs `dfs` with these arguments.
     pub fn run(&self, arguments: &[&str]) -> Ran {
         let stdout = Capture::default();
         let stderr = Capture::default();
-        let mut env = Env::new().with_config_dir(self.config.path());
+        let mut env = Env::default().with_config_dir(self.config.path());
         for (name, value) in &self.vars {
             env = env.with_var(name, value.as_str());
         }
@@ -145,13 +178,12 @@ impl Dfs {
         }
         let io = Io {
             stdin: Box::new(Cursor::new(self.stdin.clone())),
-            stdout: Box::new(stdout.clone()),
-            stderr: Box::new(stderr.clone()),
             stdin_is_terminal: self.terminal,
             stdout_is_terminal: self.terminal,
             stderr_is_terminal: self.terminal,
             no_color: !self.coloured,
             env,
+            ..Io::new(stdout.clone(), stderr.clone())
         };
         let code = run(std::iter::once("dfs").chain(arguments.iter().copied()), io);
         Ran {
@@ -177,13 +209,18 @@ impl Ran {
             .unwrap_or_else(|error| panic!("stdout is not JSON ({error}): {:?}", self.stdout))
     }
 
-    /// The structured error on stderr: exactly one line, holding one JSON object.
+    /// The structured error on stderr. See [`json_error`].
     pub fn error(&self) -> Value {
-        assert_eq!(self.stderr.lines().count(), 1, "{:?}", self.stderr);
-        let error: Value = serde_json::from_str(&self.stderr).expect("stderr is JSON");
-        assert!(error.is_object(), "{}", self.stderr);
-        error
+        json_error(&self.stderr)
     }
+}
+
+/// The structured error in `stderr`: exactly one line, holding one JSON object.
+pub fn json_error(stderr: &str) -> Value {
+    assert_eq!(stderr.lines().count(), 1, "{stderr:?}");
+    let error: Value = serde_json::from_str(stderr).expect("stderr is JSON");
+    assert!(error.is_object(), "{stderr}");
+    error
 }
 
 /// Runs a future to its end, outside any other runtime.
@@ -198,11 +235,14 @@ pub fn block_on<F: Future>(future: F) -> F::Output {
 /// A mock server that gives every request this answer. It serves from a thread of its own,
 /// so `dfs` can be run beside it without a runtime.
 pub fn server_with(answer: ResponseTemplate) -> MockServer {
-    block_on(async {
-        let server = MockServer::start().await;
-        Mock::given(any()).respond_with(answer).mount(&server).await;
-        server
-    })
+    block_on(serving(answer))
+}
+
+/// [`server_with`], for a test that has a runtime of its own.
+pub async fn serving(answer: ResponseTemplate) -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(any()).respond_with(answer).mount(&server).await;
+    server
 }
 
 /// Every request the server received.
@@ -210,27 +250,83 @@ pub fn requests(server: &MockServer) -> Vec<Request> {
     block_on(server.received_requests()).expect("the server records requests")
 }
 
-/// A successful response with one successful task holding `result`.
-pub fn envelope(result: Value) -> Value {
+/// The one request `server` received: method, path, query and JSON body.
+pub fn sent(server: &MockServer) -> (String, String, Option<String>, Option<Value>) {
+    let requests = requests(server);
+    assert_eq!(requests.len(), 1, "one request is sent");
+    let request = &requests[0];
+    let body = (!request.body.is_empty())
+        .then(|| serde_json::from_slice(&request.body).expect("the body is JSON"));
+    (
+        request.method.as_str().to_owned(),
+        request.url.path().to_owned(),
+        request.url.query().map(str::to_owned),
+        body,
+    )
+}
+
+/// Checks that `server` received one request, the account endpoint's, signed with the
+/// test credentials.
+pub fn assert_asked_for_the_account(server: &MockServer) {
+    let requests = requests(server);
+    assert_eq!(requests.len(), 1, "one request is sent");
+    let request = &requests[0];
+    assert_eq!(request.method.as_str(), "GET");
+    assert_eq!(request.url.path(), ACCOUNT_PATH);
+    assert_eq!(request.url.query(), None);
+    assert!(request.body.is_empty());
+    assert_eq!(
+        request.headers["authorization"],
+        format!("Basic {AUTH_TOKEN}").as_str()
+    );
+}
+
+/// A response whose tasks are these `(status_code, status_message, cost, result)`.
+pub fn tasks(tasks: &[(u32, &str, f64, Value)]) -> Value {
+    let tasks: Vec<Value> = tasks
+        .iter()
+        .map(|(code, message, cost, result)| {
+            json!({
+                "id": "12191545-1535-0216-0000-46b7d9f7e8f4",
+                "status_code": code,
+                "status_message": message,
+                "time": "0.5 sec.",
+                "cost": cost,
+                "result_count": 1,
+                "path": ["v3", "serp", "google", "organic", "live", "advanced"],
+                "data": {"api": "serp", "function": "live", "keyword": "rust cli"},
+                "result": result,
+            })
+        })
+        .collect();
     json!({
         "version": "0.1.20250101",
         "status_code": 20000,
         "status_message": "Ok.",
-        "time": "0.1012 sec.",
-        "cost": 0,
-        "tasks_count": 1,
+        "time": "0.6 sec.",
+        "cost": 0.002,
+        "tasks_count": tasks.len(),
         "tasks_error": 0,
-        "tasks": [{
-            "id": "12191545-1535-0216-0000-46b7d9f7e8f4",
-            "status_code": 20000,
-            "status_message": "Ok.",
-            "time": "0.0538 sec.",
-            "cost": 0,
-            "result_count": result.as_array().map_or(0, Vec::len),
-            "path": ["v3", "appendix", "user_data"],
-            "data": {"api": "appendix", "function": "user_data"},
-            "result": result,
-        }],
+        "tasks": tasks,
+    })
+}
+
+/// A successful response with one successful task holding `result`.
+pub fn envelope(result: Value) -> Value {
+    tasks(&[(20000, "Ok.", 0.0, result)])
+}
+
+/// A response with this top-level status and no tasks.
+pub fn status_envelope(code: u32, message: &str) -> Value {
+    json!({
+        "version": "0.1.20250101",
+        "status_code": code,
+        "status_message": message,
+        "time": "0 sec.",
+        "cost": 0,
+        "tasks_count": 0,
+        "tasks_error": 0,
+        "tasks": null,
     })
 }
 
@@ -241,16 +337,24 @@ pub fn ok(body: Value) -> ResponseTemplate {
 
 /// What the account endpoint answers to credentials it rejects.
 pub fn unauthorized() -> ResponseTemplate {
-    ResponseTemplate::new(401).set_body_json(json!({
-        "version": "0.1.20250101",
-        "status_code": 40100,
-        "status_message": "You are not authorized to access this resource.",
-        "time": "0 sec.",
-        "cost": 0,
-        "tasks_count": 0,
-        "tasks_error": 0,
-        "tasks": null,
-    }))
+    ResponseTemplate::new(401).set_body_json(status_envelope(
+        40100,
+        "You are not authorized to access this resource.",
+    ))
+}
+
+/// What the API answers for a path it does not have.
+pub fn not_found() -> ResponseTemplate {
+    ResponseTemplate::new(404).set_body_json(status_envelope(40400, "Not Found."))
+}
+
+/// The trimmed response to a search that found nothing.
+pub fn no_results() -> Value {
+    json!({
+        "id": "12191545-1535-0216-0000-46b7d9f7e8f4",
+        "status_code": 40102,
+        "status_message": "No Search Results.",
+    })
 }
 
 /// The result of `appendix/user_data` for the test account.
