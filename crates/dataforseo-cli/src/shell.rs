@@ -6,7 +6,7 @@
 //! - Nothing prompts unless both stdin and stdout are terminals.
 
 use std::env;
-use std::io::{self, ErrorKind, IsTerminal, Write};
+use std::io::{self, BufWriter, ErrorKind, IsTerminal, Write};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use anstream::AutoStream;
@@ -25,6 +25,9 @@ const ERROR_STYLE: Style = Style::new()
 
 /// The request log on a colour terminal: there, but out of the way.
 const LOG_STYLE: Style = Style::new().dimmed();
+
+/// How much data is gathered before it is handed to a stdout that is not a terminal.
+const STDOUT_BUFFER: usize = 64 * 1024;
 
 /// Where a run writes, and what it knows about the process it runs in.
 ///
@@ -52,8 +55,14 @@ impl Io {
         let stdout_is_terminal = io::stdout().is_terminal();
         let stderr_is_terminal = io::stderr().is_terminal();
         Self {
-            stdout: stream(io::stdout(), colored(stdout_is_terminal, no_color)),
-            stderr: stream(io::stderr(), colored(stderr_is_terminal, no_color)),
+            stdout: if stdout_is_terminal {
+                stream(io::stdout(), coloured(stdout_is_terminal, no_color))
+            } else {
+                // Rust's own stdout hands over every line by itself, which is one system
+                // call per row of data.
+                Box::new(BufWriter::with_capacity(STDOUT_BUFFER, io::stdout()))
+            },
+            stderr: stream(io::stderr(), coloured(stderr_is_terminal, no_color)),
             stdin_is_terminal: io::stdin().is_terminal(),
             stdout_is_terminal,
             stderr_is_terminal,
@@ -63,17 +72,17 @@ impl Io {
 }
 
 /// Whether a stream shows colour: only a terminal does, and not when `NO_COLOR` is set.
-const fn colored(is_terminal: bool, no_color: bool) -> bool {
+const fn coloured(is_terminal: bool, no_color: bool) -> bool {
     is_terminal && !no_color
 }
 
 /// A process stream as a writer. One that shows colour goes through anstream, which makes
 /// the escape sequences work on an old Windows console too.
-fn stream<S>(raw: S, colored: bool) -> Box<dyn Write + Send>
+fn stream<S>(raw: S, coloured: bool) -> Box<dyn Write + Send>
 where
     S: RawStream + AsLockedWrite + Write + Send + 'static,
 {
-    if colored {
+    if coloured {
         Box::new(AutoStream::always(raw))
     } else {
         Box::new(raw)
@@ -85,7 +94,7 @@ pub struct Shell {
     options: GlobalOptions,
     stdout: Box<dyn Write + Send>,
     stdout_is_terminal: bool,
-    stdout_colored: bool,
+    stdout_coloured: bool,
     stdin_is_terminal: bool,
     reporter: Reporter,
 }
@@ -97,11 +106,11 @@ impl Shell {
             options: GlobalOptions::default(),
             stdout: io.stdout,
             stdout_is_terminal: io.stdout_is_terminal,
-            stdout_colored: colored(io.stdout_is_terminal, io.no_color),
+            stdout_coloured: coloured(io.stdout_is_terminal, io.no_color),
             stdin_is_terminal: io.stdin_is_terminal,
             reporter: Reporter {
                 stderr: Arc::new(Mutex::new(io.stderr)),
-                colored: colored(io.stderr_is_terminal, io.no_color),
+                coloured: coloured(io.stderr_is_terminal, io.no_color),
                 // Machine first: JSON unless a person is reading both channels.
                 structured: !(io.stdout_is_terminal && io.stderr_is_terminal),
             },
@@ -119,8 +128,16 @@ impl Shell {
     }
 
     /// Where a command writes its data, and nothing else.
+    ///
+    /// A stdout that is not a terminal is buffered: the data reaches its reader when the
+    /// buffer fills and when the command is over.
     pub fn stdout(&mut self) -> &mut (dyn Write + Send) {
         &mut *self.stdout
+    }
+
+    /// Hands buffered data to stdout. [`crate::run`] does it when the command is over.
+    pub fn flush(&mut self) -> Result<(), Failure> {
+        delivered(self.stdout.flush())
     }
 
     /// Whether stdout is a terminal, read by a person and not by a program.
@@ -129,8 +146,8 @@ impl Shell {
     }
 
     /// Whether output on stdout may use colour.
-    pub fn stdout_is_colored(&self) -> bool {
-        self.stdout_colored
+    pub fn stdout_is_coloured(&self) -> bool {
+        self.stdout_coloured
     }
 
     /// Whether a command may ask the user something: only when a person is at both ends.
@@ -149,20 +166,12 @@ impl Shell {
     }
 
     /// Writes help or version text to stdout, styled only where stdout shows colour.
-    ///
-    /// A reader that stopped listening (`dfs --help | head -1`) is not a failure.
     pub fn print(&mut self, text: &StyledStr) -> Result<(), Failure> {
-        let written = if self.stdout_colored {
+        delivered(if self.stdout_coloured {
             write!(self.stdout, "{}", text.ansi())
         } else {
             write!(self.stdout, "{text}")
-        };
-        match written.and_then(|()| self.stdout.flush()) {
-            Err(error) if error.kind() != ErrorKind::BrokenPipe => Err(Failure::unexpected(
-                format!("cannot write to stdout: {error}"),
-            )),
-            _ => Ok(()),
-        }
+        })
     }
 
     /// Starts a client for these credentials. With `--verbose` it logs every request and
@@ -177,11 +186,22 @@ impl Shell {
     }
 }
 
+/// What became of a write to stdout. A reader that stopped listening
+/// (`dfs --help | head -1`) is not a failure.
+fn delivered(written: io::Result<()>) -> Result<(), Failure> {
+    match written {
+        Err(error) if error.kind() != ErrorKind::BrokenPipe => Err(Failure::unexpected(format!(
+            "cannot write to stdout: {error}"
+        ))),
+        _ => Ok(()),
+    }
+}
+
 /// The stderr channel: failures and the request log. Clones write to the same stream.
 #[derive(Clone)]
 pub struct Reporter {
     stderr: Arc<Mutex<Box<dyn Write + Send>>>,
-    colored: bool,
+    coloured: bool,
     structured: bool,
 }
 
@@ -218,8 +238,6 @@ impl Reporter {
                     None => format!("response: {method} {url} no response after {time} ms"),
                 }
             }
-            // An event this version does not know has no line.
-            _ => return,
         };
         let style = self.style(LOG_STYLE);
         self.line(&format!("{style}{text}{style:#}"));
@@ -227,7 +245,7 @@ impl Reporter {
 
     /// The style on a colour terminal, and no style anywhere else.
     fn style(&self, style: Style) -> Style {
-        if self.colored { style } else { Style::new() }
+        if self.coloured { style } else { Style::new() }
     }
 
     /// Writes one line. A stderr that cannot be written to has nowhere to say so.

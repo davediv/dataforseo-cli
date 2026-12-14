@@ -1,6 +1,5 @@
 # The gate every change passes: formatting, lints with warnings denied, and a
-# build plus the test suite on each of the six supported targets (PRD NFR-12).
-# Releases and the weekly drift check live in their own workflows.
+# build plus the test suite on each of the six targets `dfs` is released for.
 name: CI
 
 on:
@@ -17,11 +16,12 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # Clippy runs on Linux only, so code behind `cfg(windows)` or `cfg(target_os
-  # = "macos")` never meets it. Denying rustc's own warnings in every build
-  # keeps that code warning-free too. It reaches this workspace's crates only:
-  # Cargo caps lints for dependencies.
-  RUSTFLAGS: -D warnings
+  # Any warning about this workspace's crates fails the command: rustc's, and
+  # Cargo's own about a manifest (an unused dependency, say), which a
+  # `-D warnings` for rustc never sees. Clippy runs on Linux only, so this is
+  # also what keeps code behind `cfg(windows)` or `cfg(target_os = "macos")`
+  # free of warnings. Warnings in dependencies do not count.
+  CARGO_BUILD_WARNINGS: deny
 
 # Bash on every runner, Windows included, so one script works everywhere.
 # An explicit `shell: bash` also turns on `-o pipefail`.

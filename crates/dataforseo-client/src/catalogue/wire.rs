@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use super::{Catalogue, CatalogueError, Endpoint, Kind, Parameter, Specification, method_name};
+use super::{Catalogue, CatalogueError, Endpoint, Kind, Parameter, Specification};
 use crate::Method;
 
 /// The version of the layout below. A reader refuses any other.
@@ -29,7 +29,6 @@ struct WireCatalogue {
 #[derive(Serialize, Deserialize)]
 struct WireEndpoint {
     path: String,
-    #[serde(with = "method_name")]
     method: Method,
     kind: Kind,
     #[serde(default, skip_serializing_if = "is_false")]

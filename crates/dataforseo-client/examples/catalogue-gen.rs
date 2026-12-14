@@ -18,6 +18,7 @@
 //!   what the specification and the overlay give.
 
 use std::collections::BTreeMap;
+use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -44,32 +45,27 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run() -> Result<(), String> {
+async fn run() -> Result<(), Box<dyn Error>> {
     let options = options(std::env::args().skip(1))?;
     let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("catalogue");
     let catalogue_path = directory.join("catalogue.json");
 
-    let overlay = Overlay::parse(&read(&directory.join("overlay.yaml"))?)
-        .map_err(|error| error.to_string())?;
+    let overlay = Overlay::parse(&read(&directory.join("overlay.yaml"))?)?;
     let specification = match &options.specification {
         Some(path) => read(path)?,
         None => {
             eprintln!("fetching {}", overlay.specification.url());
-            build::fetch(&overlay.specification)
-                .await
-                .map_err(|error| error.to_string())?
+            build::fetch(&overlay.specification).await?
         }
     };
-    let catalogue = build::build(&specification, &overlay).map_err(|error| error.to_string())?;
+    let catalogue = build::build(&specification, &overlay)?;
     let json = catalogue.to_json();
     report(&catalogue, json.len());
 
     if options.check {
         if read(&catalogue_path)? != json {
-            return Err(format!(
-                "{} is out of date: run the generator without --check",
-                catalogue_path.display()
-            ));
+            let path = catalogue_path.display();
+            return Err(format!("{path} is out of date: run the generator without --check").into());
         }
         eprintln!("{} is up to date", catalogue_path.display());
     } else {
@@ -127,9 +123,9 @@ fn report(catalogue: &Catalogue, bytes: usize) {
     for (family, (specified, added)) in &families {
         eprintln!("  {:<18} {specified:>4} + {added}", family_name(family));
     }
-    let (specified, added) = families.values().fold((0, 0), |total, counts| {
-        (total.0 + counts.0, total.1 + counts.1)
-    });
+    let all = catalogue.endpoints();
+    let added = all.iter().filter(|endpoint| endpoint.is_overlay()).count();
+    let specified = all.len() - added;
     eprintln!(
         "{specified} endpoints from the specification, {added} from the overlay, {bytes} bytes"
     );

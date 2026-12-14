@@ -241,6 +241,7 @@ dependencies = [
 name = "dataforseo-client"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "reqwest",
  "rustls",
  "serde",

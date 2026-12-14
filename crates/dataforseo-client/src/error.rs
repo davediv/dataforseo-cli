@@ -40,13 +40,13 @@ impl Error {
         }
     }
 
-    pub(crate) fn with_api_code(mut self, code: Option<u32>) -> Self {
-        self.api_code = code;
+    pub(crate) fn with_api_code(mut self, code: u32) -> Self {
+        self.api_code = Some(code);
         self
     }
 
-    pub(crate) fn with_http_status(mut self, status: Option<u16>) -> Self {
-        self.http_status = status;
+    pub(crate) fn with_http_status(mut self, status: u16) -> Self {
+        self.http_status = Some(status);
         self
     }
 
@@ -56,15 +56,13 @@ impl Error {
     }
 
     /// Classifies a failure code the API reported: `40100` is credentials, the rest rejection.
-    pub(crate) fn from_api_code(code: u32, message: &str, http_status: Option<u16>) -> Self {
+    pub(crate) fn from_api_code(code: u32, message: impl Into<String>) -> Self {
         let kind = if code == CREDENTIALS_CODE {
             ErrorKind::Credentials
         } else {
             ErrorKind::ApiRejection
         };
-        Self::new(kind, message)
-            .with_api_code(Some(code))
-            .with_http_status(http_status)
+        Self::new(kind, message).with_api_code(code)
     }
 
     /// Classifies a transport error from reqwest.
@@ -87,7 +85,8 @@ impl Error {
         self.api_code
     }
 
-    /// The HTTP status of the response, when one arrived and it says something.
+    /// The HTTP status of the response the failure came with. `None` for a failed task, and
+    /// when no whole response arrived.
     pub fn http_status(&self) -> Option<u16> {
         self.http_status
     }
@@ -107,9 +106,17 @@ impl Error {
             || self
                 .http_status
                 .is_some_and(|status| (500..600).contains(&status))
-            || self.api_code.is_some_and(|code| {
-                TEMPORARY_CODES.contains(&code) || RATE_LIMIT_CODES.contains(&code)
-            })
+            || self.is_rate_limit()
+            || self
+                .api_code
+                .is_some_and(|code| TEMPORARY_CODES.contains(&code))
+    }
+
+    /// Whether the API refused the request under a rate limit: too many
+    /// requests in a minute, or too many at once.
+    pub fn is_rate_limit(&self) -> bool {
+        self.api_code
+            .is_some_and(|code| RATE_LIMIT_CODES.contains(&code))
     }
 }
 
@@ -123,6 +130,7 @@ impl fmt::Display for Error {
         };
         write!(f, "{prefix}: {}", self.message)?;
         match (self.api_code, self.http_status) {
+            // The API rejects most requests with HTTP 200, which says nothing next to its code.
             (Some(code), Some(status)) if status != 200 => {
                 write!(f, " (API code {code}, HTTP {status})")
             }
@@ -142,7 +150,7 @@ impl StdError for Error {
 }
 
 /// The status code DataForSEO uses for rejected credentials.
-pub(crate) const CREDENTIALS_CODE: u32 = 40100;
+const CREDENTIALS_CODE: u32 = 40100;
 
 /// The status codes the API documentation says to retry.
 const TEMPORARY_CODES: [u32; 5] = [40103, 50000, 50303, 50401, 50402];
@@ -171,14 +179,20 @@ mod tests {
     #[test]
     fn a_retry_may_help_after_a_temporary_failure() {
         for code in [40103, 50000, 50303, 50401, 50402, 40202, 40209] {
-            let error = Error::from_api_code(code, "Try again.", None);
+            let error = Error::from_api_code(code, "Try again.");
             assert!(error.is_retryable(), "{code}");
         }
         let network = Error::new(ErrorKind::Network, "connection refused");
         assert!(network.is_retryable());
+        assert!(!network.is_rate_limit());
+        for (code, limited) in [(40202, true), (40209, true), (50000, false)] {
+            assert_eq!(
+                Error::from_api_code(code, "Later.").is_rate_limit(),
+                limited
+            );
+        }
         for status in [500, 502, 503] {
-            let error =
-                Error::new(ErrorKind::Unexpected, "not JSON").with_http_status(Some(status));
+            let error = Error::new(ErrorKind::Unexpected, "not JSON").with_http_status(status);
             assert!(error.is_retryable(), "HTTP {status}");
         }
     }
@@ -186,12 +200,13 @@ mod tests {
     #[test]
     fn a_retry_cannot_help_after_a_rejection() {
         for code in [40100, 40101, 40200, 40400, 40501, 40503] {
-            let error = Error::from_api_code(code, "No.", Some(200));
+            let error = Error::from_api_code(code, "No.").with_http_status(200);
             assert!(!error.is_retryable(), "{code}");
         }
-        let credentials = Error::from_api_code(40100, "No.", Some(401));
+        let credentials = Error::from_api_code(40100, "No.").with_http_status(401);
         assert!(!credentials.is_retryable());
-        let not_found = Error::new(ErrorKind::Unexpected, "not JSON").with_http_status(Some(404));
+        assert!(!credentials.is_rate_limit());
+        let not_found = Error::new(ErrorKind::Unexpected, "not JSON").with_http_status(404);
         assert!(!not_found.is_retryable());
         assert!(!Error::new(ErrorKind::Unexpected, "no envelope").is_retryable());
     }

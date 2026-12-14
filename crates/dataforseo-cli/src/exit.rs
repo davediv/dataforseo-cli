@@ -12,7 +12,7 @@
 //! | 7 | Cost cap reached |
 //! | 8 | Network failure, or rate limit still hit after retries |
 
-use dataforseo_client::ErrorKind;
+use dataforseo_client::{Error, ErrorKind};
 
 /// The exit code of a command that succeeded, including one that found zero rows.
 pub const SUCCESS: u8 = 0;
@@ -41,18 +41,6 @@ pub enum FailureKind {
 }
 
 impl FailureKind {
-    /// Every class, in the order of its exit code.
-    pub const ALL: [Self; 8] = [
-        Self::Unexpected,
-        Self::Usage,
-        Self::Credentials,
-        Self::ApiRejection,
-        Self::PartialFailure,
-        Self::WaitLimit,
-        Self::CostCap,
-        Self::Network,
-    ];
-
     /// The code the process exits with.
     pub const fn exit_code(self) -> u8 {
         self as u8
@@ -69,6 +57,18 @@ impl FailureKind {
             Self::WaitLimit => "wait_limit",
             Self::CostCap => "cost_cap",
             Self::Network => "network",
+        }
+    }
+}
+
+/// The class of a failed call: that of the client's error, except that a rate limit
+/// counts with the network failures. Both exit 8, and waiting may help with both.
+impl From<&Error> for FailureKind {
+    fn from(error: &Error) -> Self {
+        if error.is_rate_limit() {
+            Self::Network
+        } else {
+            error.kind().into()
         }
     }
 }

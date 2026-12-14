@@ -1,17 +1,14 @@
 //! The parsed response: the envelope's status and every task, results kept as dynamic JSON.
 
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::error::{Error, ErrorKind};
-
-/// Returned by the accessors of a field the API left out.
-static NULL: Value = Value::Null;
 
 /// Whether a DataForSEO status code means success.
 ///
 /// The API's codes follow HTTP's classes: `20000` ("Ok.") and `20100` ("Task Created.") are
 /// the successes in use, and `40000` and up are failures.
-pub(crate) fn is_success_code(code: u32) -> bool {
+fn is_success_code(code: u32) -> bool {
     (20000..30000).contains(&code)
 }
 
@@ -24,9 +21,8 @@ pub(crate) fn is_success_code(code: u32) -> bool {
 pub struct Response {
     http_status: u16,
     status_code: u32,
-    status_message: String,
     /// The envelope as received, with its `tasks` list emptied: the tasks live in `tasks`.
-    envelope: Map<String, Value>,
+    envelope: Value,
     tasks: Vec<Task>,
 }
 
@@ -43,17 +39,17 @@ impl Response {
 
     /// The top-level status message, such as `Ok.`.
     pub fn status_message(&self) -> &str {
-        &self.status_message
+        message_of(&self.envelope)
     }
 
     /// The API version the response reports, such as `0.1.20250101`.
     pub fn version(&self) -> Option<&str> {
-        self.envelope.get("version").and_then(Value::as_str)
+        self.envelope["version"].as_str()
     }
 
     /// The execution time the response reports, such as `0.1234 sec.`.
     pub fn time(&self) -> Option<&str> {
-        self.envelope.get("time").and_then(Value::as_str)
+        self.envelope["time"].as_str()
     }
 
     /// Every task in the response, in the order the API returned them.
@@ -88,10 +84,8 @@ impl Response {
 
     /// Treats any failed task as an error: returns the first failed task's error.
     pub fn check(&self) -> Result<(), Error> {
-        match self.failed_tasks().next() {
-            Some(task) => Err(task.error().cloned().unwrap_or_else(|| {
-                Error::new(ErrorKind::Unexpected, "a task failed without an error")
-            })),
+        match self.tasks.iter().find_map(Task::error) {
+            Some(error) => Err(error.clone()),
             None => Ok(()),
         }
     }
@@ -104,30 +98,22 @@ impl Response {
 
     /// The whole response as the API sent it, envelope and tasks.
     pub fn to_raw(&self) -> Value {
-        let mut envelope = self.envelope.clone();
-        if let Some(Value::Array(items)) = envelope.get_mut("tasks") {
-            items.extend(self.tasks.iter().map(|task| task.raw.clone()));
-        }
-        Value::Object(envelope)
+        self.clone().into_raw()
     }
 
     /// Like [`Response::to_raw`], without copying.
     pub fn into_raw(self) -> Value {
         let mut envelope = self.envelope;
         if let Some(Value::Array(items)) = envelope.get_mut("tasks") {
-            items.extend(self.tasks.into_iter().map(|task| task.raw));
+            items.extend(self.tasks.into_iter().map(Task::into_raw));
         }
-        Value::Object(envelope)
+        envelope
     }
 }
 
 /// One task of a response, with its own status, cost and dynamic `result`.
 #[derive(Debug, Clone)]
 pub struct Task {
-    id: Option<String>,
-    status_code: Option<u32>,
-    status_message: String,
-    cost: f64,
     error: Option<Error>,
     /// The task object exactly as received.
     raw: Value,
@@ -135,50 +121,38 @@ pub struct Task {
 
 impl Task {
     fn from_raw(raw: Value) -> Self {
-        let id = raw.get("id").and_then(Value::as_str).map(str::to_owned);
-        let status_code = raw.get("status_code").and_then(status_code_of);
-        let status_message = raw.as_object().map(message_of).unwrap_or_default();
-        let cost = raw.get("cost").and_then(Value::as_f64).unwrap_or(0.0);
-        let error = match status_code {
+        let error = match status_code_of(&raw["status_code"]) {
             Some(code) if is_success_code(code) => None,
             Some(code) => Some(Error::from_api_code(
                 code,
-                &message_or_default(&status_message, code),
-                None,
+                message_or_default(message_of(&raw), code),
             )),
             None => Some(Error::new(
                 ErrorKind::Unexpected,
                 "a task in the response carries no status code",
             )),
         };
-        Self {
-            id,
-            status_code,
-            status_message,
-            cost,
-            error,
-            raw,
-        }
+        Self { error, raw }
     }
 
     /// The task id the API assigned, when it sent one.
     pub fn id(&self) -> Option<&str> {
-        self.id.as_deref()
+        self.raw["id"].as_str()
     }
 
     /// The task's DataForSEO status code; `None` when the task carries none.
     pub fn status_code(&self) -> Option<u32> {
-        self.status_code
+        status_code_of(&self.raw["status_code"])
     }
 
     /// The task's status message, such as `Ok.` or `Invalid Field: 'keyword'.`.
     pub fn status_message(&self) -> &str {
-        &self.status_message
+        message_of(&self.raw)
     }
 
     /// The task's cost in USD; `0.0` when the API sent none.
     pub fn cost(&self) -> f64 {
-        self.cost
+        self.raw["cost"].as_f64().unwrap_or(0.0)
     }
 
     /// Whether the task succeeded.
@@ -193,17 +167,17 @@ impl Task {
 
     /// The request echo the API returns with the task (`data`); null when absent.
     pub fn data(&self) -> &Value {
-        self.raw.get("data").unwrap_or(&NULL)
+        &self.raw["data"]
     }
 
     /// The endpoint path segments the API returns with the task (`path`); null when absent.
     pub fn path(&self) -> &Value {
-        self.raw.get("path").unwrap_or(&NULL)
+        &self.raw["path"]
     }
 
     /// The task's `result`, as dynamic JSON; null when the API sent none.
     pub fn result(&self) -> &Value {
-        self.raw.get("result").unwrap_or(&NULL)
+        &self.raw["result"]
     }
 
     /// Takes the task's `result` out without copying it.
@@ -233,67 +207,36 @@ pub(crate) fn parse(
     content_type: Option<&str>,
     body: &[u8],
 ) -> Result<Response, Error> {
-    let http = Some(http_status);
-    let mut envelope = match serde_json::from_slice::<Value>(body) {
-        Ok(Value::Object(map)) => map,
-        Ok(_) if http_status == 401 => return Err(credentials_without_envelope()),
-        Ok(_) => {
-            return Err(Error::new(
-                ErrorKind::Unexpected,
-                "the response is JSON but not an envelope",
-            )
-            .with_http_status(http));
-        }
-        Err(_) if http_status == 401 => return Err(credentials_without_envelope()),
+    let parsed = serde_json::from_slice::<Value>(body);
+    if http_status == 401 {
+        return Err(credentials_rejected(parsed.ok().as_ref()));
+    }
+    let unexpected =
+        |message: &str| Error::new(ErrorKind::Unexpected, message).with_http_status(http_status);
+
+    let mut envelope = match parsed {
+        Ok(envelope @ Value::Object(_)) => envelope,
+        Ok(_) => return Err(unexpected("the response is JSON but not an envelope")),
         Err(err) => {
             let message = format!(
                 "the response is not JSON ({}, {} bytes)",
                 content_type.unwrap_or("no content type"),
                 body.len()
             );
-            return Err(Error::new(ErrorKind::Unexpected, message)
-                .with_http_status(http)
-                .with_source(err));
+            return Err(unexpected(&message).with_source(err));
         }
     };
-
-    let status_message = message_of(&envelope);
-    let Some(status_code) = envelope.get("status_code").and_then(status_code_of) else {
-        if http_status == 401 {
-            return Err(credentials_without_envelope());
-        }
-        return Err(Error::new(
-            ErrorKind::Unexpected,
-            "the response carries no top-level status code",
-        )
-        .with_http_status(http));
+    let Some(status_code) = status_code_of(&envelope["status_code"]) else {
+        return Err(unexpected("the response carries no top-level status code"));
     };
-
-    if http_status == 401 {
-        // Credentials whatever the body says; keep the API's code when it is a failure code.
-        let Some(code) = Some(status_code).filter(|code| !is_success_code(*code)) else {
-            return Err(credentials_without_envelope());
-        };
-        return Err(Error::new(
-            ErrorKind::Credentials,
-            message_or_default(&status_message, code),
-        )
-        .with_api_code(Some(code))
-        .with_http_status(http));
-    }
-
     if !is_success_code(status_code) {
-        let message = message_or_default(&status_message, status_code);
-        return Err(Error::from_api_code(status_code, &message, http));
+        let message = message_or_default(message_of(&envelope), status_code);
+        return Err(Error::from_api_code(status_code, message).with_http_status(http_status));
     }
-
     if !(200..300).contains(&http_status) {
-        return Err(Error::new(
-            ErrorKind::Unexpected,
-            format!("the response reports success ({status_code}) with HTTP {http_status}"),
-        )
-        .with_api_code(Some(status_code))
-        .with_http_status(http));
+        let message =
+            format!("the response reports success ({status_code}) with HTTP {http_status}");
+        return Err(unexpected(&message).with_api_code(status_code));
     }
 
     let tasks = match envelope.get_mut("tasks") {
@@ -303,30 +246,37 @@ pub(crate) fn parse(
             .map(Task::from_raw)
             .collect(),
         Some(_) => {
-            return Err(Error::new(
-                ErrorKind::Unexpected,
-                "the response's `tasks` field is not a list",
-            )
-            .with_api_code(Some(status_code))
-            .with_http_status(http));
+            return Err(
+                unexpected("the response's `tasks` field is not a list").with_api_code(status_code)
+            );
         }
     };
 
     Ok(Response {
         http_status,
         status_code,
-        status_message,
         envelope,
         tasks,
     })
 }
 
-fn credentials_without_envelope() -> Error {
-    Error::new(
-        ErrorKind::Credentials,
-        "the API answered HTTP 401 Unauthorized",
-    )
-    .with_http_status(Some(401))
+/// What an HTTP 401 answer is, whatever its body says: rejected credentials. The error keeps
+/// the API's own code and message when the body carries a failure status.
+fn credentials_rejected(body: Option<&Value>) -> Error {
+    let failure = body
+        .and_then(|body| Some((status_code_of(&body["status_code"])?, message_of(body))))
+        .filter(|(code, _)| !is_success_code(*code));
+    match failure {
+        Some((code, message)) => {
+            Error::new(ErrorKind::Credentials, message_or_default(message, code))
+                .with_api_code(code)
+        }
+        None => Error::new(
+            ErrorKind::Credentials,
+            "the API answered HTTP 401 Unauthorized",
+        ),
+    }
+    .with_http_status(401)
 }
 
 /// Reads a status code sent as a number (or, defensively, as a numeric string).
@@ -338,12 +288,9 @@ fn status_code_of(value: &Value) -> Option<u32> {
     }
 }
 
-fn message_of(object: &Map<String, Value>) -> String {
-    object
-        .get("status_message")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned()
+/// The `status_message` of an envelope or a task; empty when it has none.
+fn message_of(object: &Value) -> &str {
+    object["status_message"].as_str().unwrap_or_default()
 }
 
 fn message_or_default(message: &str, code: u32) -> String {

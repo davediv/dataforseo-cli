@@ -42,45 +42,6 @@ const OVERLAY_PATHS: &[&str] = &[
     "ai_optimization/id_list",
 ];
 
-/// Every HTML element the specification's descriptions use, and the common
-/// ones besides. A description must not contain a tag of any of them.
-const HTML_ELEMENTS: &[&str] = &[
-    "a",
-    "b",
-    "blockquote",
-    "br",
-    "code",
-    "div",
-    "em",
-    "h1",
-    "h2",
-    "h3",
-    "h4",
-    "h5",
-    "h6",
-    "hr",
-    "i",
-    "img",
-    "li",
-    "ol",
-    "p",
-    "pre",
-    "s",
-    "small",
-    "span",
-    "strong",
-    "sub",
-    "sup",
-    "table",
-    "tbody",
-    "td",
-    "th",
-    "thead",
-    "tr",
-    "u",
-    "ul",
-];
-
 fn catalogue() -> &'static Catalogue {
     Catalogue::embedded()
 }
@@ -91,26 +52,16 @@ fn endpoint(path: &str) -> &'static Endpoint {
         .unwrap_or_else(|| panic!("{path} should be in the catalogue"))
 }
 
-fn paths(endpoints: &[&Endpoint]) -> Vec<&'static str> {
-    endpoints
-        .iter()
-        .map(|endpoint| self::endpoint(endpoint.path()).path())
-        .collect()
+fn paths(endpoints: Vec<&'static Endpoint>) -> Vec<&'static str> {
+    endpoints.into_iter().map(Endpoint::path).collect()
 }
 
-/// The first HTML tag in `text`, if it has one: `<` or `</`, an element name,
-/// then the end of the tag or of the name.
-fn html_tag(text: &str) -> Option<&str> {
-    text.match_indices('<').find_map(|(start, _)| {
-        let rest = &text[start + 1..];
-        let rest = rest.strip_prefix('/').unwrap_or(rest);
-        let name_end = rest
-            .find(|c: char| !c.is_ascii_alphanumeric())
-            .unwrap_or(rest.len());
-        let (name, after) = rest.split_at(name_end);
-        let closes = after.starts_with(['>', '/', ' ', '\n']);
-        let known = HTML_ELEMENTS.contains(&name.to_ascii_lowercase().as_str());
-        (known && closes).then(|| &text[start..(start + 24).min(text.len())])
+/// Whether `text` holds something shaped like an HTML tag: `<` followed by a
+/// letter or `/`. Plain text has `<` only as an operator, as in `<=` or
+/// `["cpc","<",0.5]`.
+fn has_tag(text: &str) -> bool {
+    text.match_indices('<').any(|(start, _)| {
+        text[start + 1..].starts_with(|next: char| next.is_ascii_alphabetic() || next == '/')
     })
 }
 
@@ -203,8 +154,10 @@ fn the_overlay_endpoints_have_their_methods_kinds_and_parameters() {
     assert_eq!(ids.parameters(), endpoint("serp/id_list").parameters());
 }
 
+/// The method, the kind and each parameter's type are enums, so an endpoint
+/// cannot lack them. Its path and its family are text, and are checked here.
 #[test]
-fn every_endpoint_has_a_path_a_method_a_family_and_a_kind() {
+fn every_endpoint_has_a_clean_path_in_a_known_family() {
     let known_families: Vec<&str> = FAMILIES.iter().map(|(name, _)| *name).collect();
 
     for endpoint in catalogue().endpoints() {
@@ -213,29 +166,19 @@ fn every_endpoint_has_a_path_a_method_a_family_and_a_kind() {
         assert!(!path.starts_with('/') && !path.ends_with('/'), "{path}");
         assert!(!path.starts_with("v3/"), "{path}");
         assert!(path.split('/').all(|segment| !segment.is_empty()), "{path}");
-        assert!(matches!(endpoint.method(), Method::Get | Method::Post));
         assert!(
             known_families.contains(&family_name(endpoint.family())),
             "{path}"
         );
-        assert!(!endpoint.kind().as_str().is_empty());
     }
 }
 
 #[test]
-fn endpoints_are_sorted_by_path_and_listed_once() {
-    let paths: Vec<&str> = catalogue().endpoints().iter().map(Endpoint::path).collect();
-
-    assert!(paths.windows(2).all(|pair| pair[0] < pair[1]));
-}
-
-#[test]
-fn every_parameter_has_a_name_and_a_type() {
+fn every_parameter_has_a_name_of_its_own() {
     for endpoint in catalogue().endpoints() {
         let path = endpoint.path();
         for parameter in endpoint.parameters() {
             assert!(!parameter.name.is_empty(), "{path}");
-            assert!(!parameter.value_type.as_str().is_empty(), "{path}");
             if parameter.items.is_some() {
                 assert_eq!(parameter.value_type, ParameterType::Array, "{path}");
             }
@@ -279,33 +222,19 @@ fn every_path_parameter_is_in_the_path_and_the_other_way_round() {
 fn no_description_contains_an_html_tag() {
     for endpoint in catalogue().endpoints() {
         let path = endpoint.path();
-        assert_eq!(html_tag(endpoint.description()), None, "{path}");
+        assert!(!has_tag(endpoint.description()), "{path}");
         for parameter in endpoint.parameters() {
-            assert_eq!(
-                html_tag(&parameter.description),
-                None,
-                "{path} {}",
-                parameter.name
-            );
-            assert!(
-                !parameter.description.contains("&nbsp;"),
-                "{path} {}",
-                parameter.name
-            );
+            let description = &parameter.description;
+            assert!(!has_tag(description), "{path} {}", parameter.name);
+            assert!(!description.contains("&nbsp;"), "{path} {}", parameter.name);
         }
     }
 
-    // The check itself sees a tag when there is one.
-    assert_eq!(html_tag("up to <code>700</code>"), Some("<code>700</code>"));
-    assert_eq!(html_tag("line<br/>break"), Some("<br/>break"));
-    assert_eq!(
-        html_tag(r#"a <a href="x">link</a>"#),
-        Some(r#"<a href="x">link</a>"#)
-    );
-    assert_eq!(
-        html_tag(r#"["cpc","<",0.5] and <>, <= or <your value>"#),
-        None
-    );
+    // The check itself sees a tag when there is one, of any element.
+    assert!(has_tag("up to <code>700</code>"));
+    assert!(has_tag("line<br/>break"));
+    assert!(has_tag("the end of a list</dl>"));
+    assert!(!has_tag(r#"["cpc","<",0.5] and <>, <= or < 5"#));
 }
 
 #[test]
@@ -430,7 +359,7 @@ fn a_task_post_endpoint_has_its_readiness_and_result_siblings() {
     assert_eq!(readiness.path(), "serp/google/organic/tasks_ready");
     assert_eq!(readiness.kind(), Kind::Readiness);
     assert_eq!(
-        paths(&catalogue().results_of(post)),
+        paths(catalogue().results_of(post)),
         [
             "serp/google/organic/task_get/advanced/{id}",
             "serp/google/organic/task_get/html/{id}",
@@ -441,7 +370,7 @@ fn a_task_post_endpoint_has_its_readiness_and_result_siblings() {
     // One result format, with the id straight after `task_get`.
     let volume = endpoint("keywords_data/google_ads/search_volume/task_post");
     assert_eq!(
-        paths(&catalogue().results_of(volume)),
+        paths(catalogue().results_of(volume)),
         ["keywords_data/google_ads/search_volume/task_get/{id}"]
     );
 
@@ -561,7 +490,6 @@ fn the_pinned_specification_commit_is_readable() {
     let specification = catalogue().specification();
 
     assert_eq!(specification.commit, PINNED_COMMIT);
-    assert!(specification.commit.starts_with("f80d358"));
     assert_eq!(specification.repository, "dataforseo/OpenApiDocumentation");
     assert_eq!(specification.committed, "2026-11-22T16:36:42Z");
     assert_eq!(

@@ -15,6 +15,7 @@ repository.workspace = true
 catalogue-build = ["dep:serde-saphyr"]
 
 [dependencies]
+bytes.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
 serde.workspace = true

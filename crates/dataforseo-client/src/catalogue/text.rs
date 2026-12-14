@@ -44,8 +44,8 @@ pub(super) fn plain_text(html: &str) -> String {
         rest = &rest[start..];
         if rest.starts_with('<') {
             match tag(rest) {
-                Some((name, len)) => {
-                    if BLOCK_TAGS.contains(&name.as_str()) {
+                Some((ends_line, len)) => {
+                    if ends_line {
                         text.push('\n');
                     }
                     rest = &rest[len..];
@@ -73,9 +73,9 @@ pub(super) fn plain_text(html: &str) -> String {
 }
 
 /// Reads the HTML tag at the start of `html`, which begins with `<`. Returns
-/// its lower-case name and its length in bytes, or `None` when the `<` is plain
-/// text, as in `"<="` or `<your value>`.
-fn tag(html: &str) -> Option<(String, usize)> {
+/// whether the tag ends a line and its length in bytes, or `None` when the `<`
+/// is plain text, as in `"<="` or `<your value>`.
+fn tag(html: &str) -> Option<(bool, usize)> {
     let inner = &html[1..];
     let name_start = inner.strip_prefix('/').unwrap_or(inner);
     if !name_start.starts_with(|c: char| c.is_ascii_alphabetic()) {
@@ -86,13 +86,13 @@ fn tag(html: &str) -> Option<(String, usize)> {
     if inner[..end].contains('<') {
         return None;
     }
-    let name: String = name_start
-        .chars()
-        .take_while(char::is_ascii_alphanumeric)
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    let known = BLOCK_TAGS.contains(&name.as_str()) || INLINE_TAGS.contains(&name.as_str());
-    known.then_some((name, 1 + end + 1))
+    let name_end = name_start
+        .find(|c: char| !c.is_ascii_alphanumeric())
+        .unwrap_or(name_start.len());
+    let name = &name_start[..name_end];
+    let is_one_of = |tags: &[&str]| tags.iter().any(|tag| tag.eq_ignore_ascii_case(name));
+    let ends_line = is_one_of(BLOCK_TAGS);
+    (ends_line || is_one_of(INLINE_TAGS)).then_some((ends_line, 1 + end + 1))
 }
 
 /// Decodes the character reference at the start of `html`, which begins with

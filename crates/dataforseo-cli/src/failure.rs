@@ -21,7 +21,7 @@ pub struct Failure {
 }
 
 impl Failure {
-    /// A failure of this class. A retry is taken not to help until [`Failure::retryable`]
+    /// A failure of this class. A retry is taken not to help until [`Failure::with_retryable`]
     /// says otherwise.
     pub fn new(kind: FailureKind, message: impl Into<String>) -> Self {
         Self {
@@ -44,13 +44,17 @@ impl Failure {
     }
 
     /// What a panic becomes: an unexpected failure that asks for a bug report.
-    pub fn from_panic(panic: &(dyn Any + Send)) -> Self {
+    pub fn from_panic(panic: &(dyn Any + Send), location: Option<&str>) -> Self {
         let cause = panic
             .downcast_ref::<&str>()
             .copied()
             .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
             .unwrap_or("no message");
-        Self::unexpected(format!("dfs stopped on an internal error: {cause}")).with_hint(concat!(
+        let mut message = format!("dfs stopped on an internal error: {cause}");
+        if let Some(location) = location {
+            message.push_str(&format!(" (at {location})"));
+        }
+        Self::unexpected(message).with_hint(concat!(
             "This is a bug. Please report it at ",
             env!("CARGO_PKG_REPOSITORY"),
             "/issues"
@@ -71,7 +75,7 @@ impl Failure {
     }
 
     /// Says whether running the same command again may succeed.
-    pub fn retryable(mut self, retryable: bool) -> Self {
+    pub fn with_retryable(mut self, retryable: bool) -> Self {
         self.retryable = retryable;
         self
     }
@@ -139,11 +143,12 @@ impl fmt::Display for Failure {
     }
 }
 
-/// A failure the client reported keeps its class, its API code and its retry hint.
+/// A failure the client reported keeps its API code and its retry hint, and has the
+/// class [`FailureKind`] gives its error.
 impl From<&dataforseo_client::Error> for Failure {
     fn from(error: &dataforseo_client::Error) -> Self {
         Self {
-            kind: error.kind().into(),
+            kind: error.into(),
             api_code: error.api_code(),
             message: error.message().to_owned(),
             hint: None,
@@ -158,14 +163,17 @@ impl From<dataforseo_client::Error> for Failure {
     }
 }
 
-/// Arguments clap refused are a usage error: its first line is the message, and the rest
-/// (possible values, a tip, the usage line) is the hint.
+/// Arguments clap refused are a usage error. clap writes what is wrong first and, after an
+/// empty line, how to put it right (a tip, the usage line, a pointer to `--help`): the
+/// first part is the message and the rest is the hint.
 impl From<&clap::Error> for Failure {
     fn from(error: &clap::Error) -> Self {
         let text = error.render().to_string();
-        let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
-        let first = lines.next().unwrap_or("the arguments are not valid");
-        let message = first.strip_prefix("error: ").unwrap_or(first);
-        Self::usage(message).with_hint(lines.collect::<Vec<_>>().join("\n"))
+        let mut lines = text.lines().map(str::trim);
+        let problem: Vec<&str> = lines.by_ref().take_while(|line| !line.is_empty()).collect();
+        let advice: Vec<&str> = lines.filter(|line| !line.is_empty()).collect();
+        let message = problem.join(" ");
+        let message = message.strip_prefix("error: ").unwrap_or(&message);
+        Self::usage(message).with_hint(advice.join("\n"))
     }
 }

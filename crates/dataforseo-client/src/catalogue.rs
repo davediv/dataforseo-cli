@@ -25,6 +25,13 @@ mod wire;
 /// The compact catalogue written by the generator.
 const EMBEDDED: &str = include_str!("../catalogue/catalogue.json");
 
+/// The path segments by which the API names the three steps of its task
+/// workflow. The generator reads an endpoint's kind from them, and a
+/// task-post endpoint's siblings are found by them.
+const TASK_POST: &str = "task_post";
+const TASKS_READY: &str = "tasks_ready";
+const TASK_GET: &str = "task_get";
+
 /// The families of the API and the names DataForSEO gives them.
 const FAMILY_NAMES: &[(&str, &str)] = &[
     ("ai_optimization", "AI Optimization"),
@@ -270,7 +277,7 @@ impl Catalogue {
     /// endpoint.
     pub fn readiness_of(&self, task_post: &Endpoint) -> Option<&Endpoint> {
         let prefix = task_post.task_prefix()?;
-        self.exact(&format!("{prefix}tasks_ready"))
+        self.exact(&format!("{prefix}{TASKS_READY}"))
     }
 
     /// The endpoints that return the results of a task-post endpoint's tasks:
@@ -280,7 +287,7 @@ impl Catalogue {
         let Some(prefix) = task_post.task_prefix() else {
             return Vec::new();
         };
-        let results = format!("{prefix}task_get");
+        let results = format!("{prefix}{TASK_GET}");
         self.endpoints
             .iter()
             .filter(|endpoint| {
@@ -355,7 +362,7 @@ impl Endpoint {
         if self.kind != Kind::TaskPost {
             return None;
         }
-        self.path.strip_suffix("task_post")
+        self.path.strip_suffix(TASK_POST)
     }
 
     /// Matches a concrete path against this endpoint's path, segment by
@@ -480,26 +487,4 @@ pub fn family_name(family: &str) -> &str {
 /// The parameter name in a `{name}` path segment.
 fn placeholder(segment: &str) -> Option<&str> {
     segment.strip_prefix('{')?.strip_suffix('}')
-}
-
-/// Reads and writes a [`Method`] as `GET` or `POST`.
-mod method_name {
-    use serde::de::Error;
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    use crate::Method;
-
-    pub(super) fn serialize<S: Serializer>(
-        method: &Method,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(method.as_str())
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Method, D::Error> {
-        let name = String::deserialize(deserializer)?;
-        Method::from_name(&name).ok_or_else(|| D::Error::unknown_variant(&name, &["GET", "POST"]))
-    }
 }

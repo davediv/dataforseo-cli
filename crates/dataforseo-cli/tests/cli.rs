@@ -1,9 +1,14 @@
-//! Runs the built `dfs` binary and checks what it prints and how it exits.
+//! Runs the built `dfs` binary and checks what a real process prints and how it exits.
+//!
+//! What the shell writes for each case is checked in-process, in `shell.rs`. Here are the
+//! things only a process shows: its environment, its real streams and its exit status.
 
-use std::process::{Command, Output, Stdio};
+use std::io::{self, Write};
+use std::process::{self, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use dataforseo_cli::shell::Io;
 use serde_json::Value;
 
 /// Every way to invoke the commands that exist so far, with the exit code of each.
@@ -47,31 +52,12 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8(bytes.to_vec()).expect("the output is UTF-8")
 }
 
-#[test]
-fn version_prints_the_binary_name_and_the_package_version() {
-    let output = dfs(&["--version"]);
-
-    assert!(output.status.success());
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout).trim_end(),
-        concat!("dfs ", env!("CARGO_PKG_VERSION"))
-    );
-}
-
-#[test]
-fn help_exits_successfully_and_prints_usage() {
-    let output = dfs(&["--help"]);
-
-    assert!(output.status.success());
-    assert!(String::from_utf8_lossy(&output.stdout).contains("Usage:"));
-}
-
-#[test]
-fn help_lists_the_global_flags() {
-    let help = text(&dfs(&["--help"]).stdout);
-
-    for flag in ["--profile <NAME>", "--format <FORMAT>", "-v, --verbose"] {
-        assert!(help.contains(flag), "{flag} should be in the help");
+/// What every invocation must do, however it was started: exit with its code, and keep
+/// stdout for data, so a failure writes nothing there.
+fn check(args: &[&str], code: i32, output: &Output) {
+    assert_eq!(output.status.code(), Some(code), "dfs {args:?}");
+    if code != 0 {
+        assert!(output.stdout.is_empty(), "dfs {args:?} wrote to stdout");
     }
 }
 
@@ -81,43 +67,11 @@ fn an_unknown_flag_exits_2_with_one_json_error_and_nothing_on_stdout() {
     let stderr = text(&output.stderr);
     let error: Value = serde_json::from_str(&stderr).expect("stderr is one JSON document");
 
-    assert_eq!(output.status.code(), Some(2));
-    assert!(output.stdout.is_empty());
+    check(&["--no-such-flag"], 2, &output);
     assert_eq!(stderr.lines().count(), 1);
     assert_eq!(error["kind"], "usage");
-    assert_eq!(
-        error["message"],
-        "unexpected argument '--no-such-flag' found"
-    );
+    assert!(error["message"].is_string());
     assert_eq!(error["retryable"], false);
-    assert!(error.get("api_code").is_none());
-}
-
-#[test]
-fn a_format_that_does_not_exist_exits_2_and_names_the_formats() {
-    let output = dfs(&["--format", "xml"]);
-    let error: Value = serde_json::from_slice(&output.stderr).expect("stderr is JSON");
-
-    assert_eq!(output.status.code(), Some(2));
-    assert!(output.stdout.is_empty());
-    assert_eq!(error["kind"], "usage");
-    assert!(
-        error["hint"]
-            .as_str()
-            .is_some_and(|hint| hint.contains("json, ndjson, csv, table"))
-    );
-}
-
-#[test]
-fn every_invocation_exits_with_its_code() {
-    for (args, code) in INVOCATIONS {
-        let output = dfs(args);
-
-        assert_eq!(output.status.code(), Some(*code), "dfs {args:?}");
-        if *code != 0 {
-            assert!(output.stdout.is_empty(), "dfs {args:?} wrote to stdout");
-        }
-    }
 }
 
 #[test]
@@ -129,13 +83,14 @@ fn piped_output_has_no_escape_sequences_whatever_the_environment_asks_for() {
         &[("FORCE_COLOR", "1"), ("TERM", "xterm-256color")],
     ];
 
-    for (args, _) in INVOCATIONS {
+    for (args, code) in INVOCATIONS {
         for environment in environments {
             let output = command(args)
                 .envs(environment.iter().copied())
                 .output()
                 .expect("the dfs binary should run");
 
+            check(args, *code, &output);
             for stream in [&output.stdout, &output.stderr] {
                 assert!(
                     !stream.contains(&0x1b),
@@ -144,6 +99,58 @@ fn piped_output_has_no_escape_sequences_whatever_the_environment_asks_for() {
             }
         }
     }
+}
+
+/// Set in the copy of this test binary that plays `dfs` in
+/// [`a_panic_reaches_a_script_as_one_json_error`].
+const PANICKING_CHILD: &str = "DFS_TEST_PANICKING_CHILD";
+
+/// A stdout that panics when it is written to, as a bug in a command would.
+struct Panicking;
+
+impl Write for Panicking {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+        panic!("the writer gave up");
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Rust prints its own report when something panics, and the test harness hides it from
+/// a test that runs in-process. So this test starts itself again as a child, and the
+/// child is `dfs` with a stdout that panics: its stderr is a real one.
+#[test]
+fn a_panic_reaches_a_script_as_one_json_error() {
+    if std::env::var_os(PANICKING_CHILD).is_some() {
+        let io = Io {
+            stdout: Box::new(Panicking),
+            stderr: Box::new(io::stderr()),
+            stdin_is_terminal: false,
+            stdout_is_terminal: false,
+            stderr_is_terminal: false,
+            no_color: false,
+        };
+        process::exit(dataforseo_cli::run_process(["dfs", "--help"], io).into());
+    }
+
+    let child = Command::new(std::env::current_exe().expect("this test binary has a path"))
+        .args(["a_panic_reaches_a_script_as_one_json_error", "--exact"])
+        .arg("--nocapture")
+        .env(PANICKING_CHILD, "1")
+        .env("RUST_BACKTRACE", "1")
+        .output()
+        .expect("the test binary should run again");
+    let stderr = text(&child.stderr);
+    let error: Value = serde_json::from_str(&stderr).expect("stderr is one JSON document");
+    let message = error["message"].as_str().expect("the error has a message");
+
+    assert_eq!(child.status.code(), Some(1));
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    assert_eq!(error["kind"], "unexpected");
+    assert!(message.contains("the writer gave up"), "{message}");
+    assert!(message.contains("cli.rs:"), "{message}");
 }
 
 /// With stdin left open and never written to, a command that read from it would never end.
@@ -158,17 +165,19 @@ fn no_invocation_waits_for_input() {
             .expect("the dfs binary should start");
         let started = Instant::now();
 
-        let status = loop {
-            if let Some(status) = child.try_wait().expect("the child can be waited for") {
-                break status;
-            }
+        while child
+            .try_wait()
+            .expect("the child can be waited for")
+            .is_none()
+        {
             if started.elapsed() > PATIENCE {
                 child.kill().expect("the child can be stopped");
                 panic!("dfs {args:?} was still running after {PATIENCE:?}: it waits for input");
             }
             thread::sleep(Duration::from_millis(5));
-        };
+        }
 
-        assert_eq!(status.code(), Some(*code), "dfs {args:?}");
+        let output = child.wait_with_output().expect("the output can be read");
+        check(args, *code, &output);
     }
 }

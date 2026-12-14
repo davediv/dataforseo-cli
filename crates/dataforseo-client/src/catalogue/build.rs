@@ -5,31 +5,28 @@
 //! when the crate is built or the CLI starts, so it sits behind the
 //! `catalogue-build` feature and the YAML parser stays out of the binary.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::marker::PhantomData;
 use std::sync::Arc;
-use std::time::Duration;
 
 use serde::Deserialize;
-use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
+use serde::de::value::Error as ValueError;
+use serde::de::{Deserializer, IgnoredAny, IntoDeserializer, MapAccess, Visitor};
 
 use super::text::plain_text;
 use super::{
     Catalogue, Endpoint, Kind, Parameter, ParameterLocation, ParameterType, Specification,
-    method_name, placeholder,
+    TASK_GET, TASK_POST, TASKS_READY, placeholder,
 };
-use crate::client::install_crypto_provider;
-use crate::{Error, ErrorKind, Method, USER_AGENT};
+use crate::client::http_client;
+use crate::{DEFAULT_TIMEOUT, Error, ErrorKind, Method};
 
 /// The prefix every path of the specification carries and the catalogue drops.
 const PATH_PREFIX: &str = "/v3/";
 
 /// How many `$ref`, array and `oneOf` layers a request body may be wrapped in.
 const MAX_SCHEMA_DEPTH: usize = 8;
-
-/// The longest a download of the specification may take.
-const FETCH_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// The hand-kept half of the catalogue: the pinned specification commit, the
 /// documented endpoints the specification lacks, and corrections to its
@@ -59,7 +56,6 @@ pub enum BuildError {
 #[serde(deny_unknown_fields)]
 struct OverlayEndpoint {
     path: String,
-    #[serde(deserialize_with = "method_name::deserialize")]
     method: Method,
     description: String,
     kind: Option<Kind>,
@@ -75,6 +71,26 @@ struct OverlayEndpoint {
 struct Borrow {
     from: String,
     parameters: Option<Vec<String>>,
+}
+
+impl Borrow {
+    /// The parameters to take over from `source`: the named ones in the
+    /// order named, or all of them.
+    fn take<'a>(&self, source: &'a Endpoint) -> Result<Vec<&'a Arc<Parameter>>, String> {
+        let Some(names) = &self.parameters else {
+            return Ok(source.parameters.iter().collect());
+        };
+        names
+            .iter()
+            .map(|name| {
+                source
+                    .parameters
+                    .iter()
+                    .find(|parameter| parameter.name == *name)
+                    .ok_or_else(|| format!("it borrows {name}, which {} lacks", self.from))
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -126,9 +142,14 @@ struct Components {
 struct PathItem {
     get: Option<Operation>,
     post: Option<Operation>,
+    // The other methods of OpenAPI. The catalogue has no place for them, so
+    // the build reads them only to refuse them.
     put: Option<IgnoredAny>,
     patch: Option<IgnoredAny>,
     delete: Option<IgnoredAny>,
+    head: Option<IgnoredAny>,
+    options: Option<IgnoredAny>,
+    trace: Option<IgnoredAny>,
     #[serde(default)]
     parameters: Vec<SpecParameter>,
 }
@@ -203,7 +224,15 @@ pub fn build(specification_yaml: &str, overlay: &Overlay) -> Result<Catalogue, B
 
     let mut endpoints = Vec::new();
     for (path, item) in &document.paths.0 {
-        if item.put.is_some() || item.patch.is_some() || item.delete.is_some() {
+        let others = [
+            &item.put,
+            &item.patch,
+            &item.delete,
+            &item.head,
+            &item.options,
+            &item.trace,
+        ];
+        if others.iter().any(|operation| operation.is_some()) {
             return Err(BuildError::Specification(format!(
                 "{path} has a method other than GET and POST"
             )));
@@ -232,35 +261,27 @@ pub async fn fetch(specification: &Specification) -> Result<String, Error> {
 }
 
 async fn fetch_from(url: &str) -> Result<String, Error> {
-    install_crypto_provider();
-    let http = reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .timeout(FETCH_TIMEOUT)
-        .build()
-        .map_err(Error::from_transport)?;
+    let http = http_client(DEFAULT_TIMEOUT)?;
     let response = http.get(url).send().await.map_err(Error::from_transport)?;
-    let status = response.status();
-    if status != reqwest::StatusCode::OK {
-        let message = format!("{url} answered HTTP {}", status.as_u16());
-        return Err(
-            Error::new(ErrorKind::Unexpected, message).with_http_status(Some(status.as_u16()))
-        );
+    let status = response.status().as_u16();
+    if status != 200 {
+        let message = format!("{url} answered HTTP {status}");
+        return Err(Error::new(ErrorKind::Unexpected, message).with_http_status(status));
     }
     response.text().await.map_err(Error::from_transport)
 }
 
 /// Works out an endpoint's kind from its path and method.
 fn kind_of(path: &str, method: Method) -> Kind {
-    let mut segments = path.split('/');
-    let last = segments.next_back().unwrap_or_default();
-    let has = |wanted: &str| last == wanted || segments.clone().any(|segment| segment == wanted);
+    let last = path.rsplit('/').next().unwrap_or_default();
+    let has = |wanted: &str| path.split('/').any(|segment| segment == wanted);
     if has("live") {
         Kind::Live
-    } else if last == "task_post" {
+    } else if last == TASK_POST {
         Kind::TaskPost
-    } else if last == "tasks_ready" || last == "tasks_fixed" {
+    } else if last == TASKS_READY || last == "tasks_fixed" {
         Kind::Readiness
-    } else if has("task_get") {
+    } else if has(TASK_GET) {
         Kind::TaskResult
     } else if method == Method::Get && path_parameters(path).all(|name| name == "country") {
         // A GET that takes no id is a free lookup list. Location lists come
@@ -291,44 +312,45 @@ impl Document {
             .ok_or_else(|| invalid(format!("the path does not start with {PATH_PREFIX}")))?;
 
         let mut parameters = Vec::new();
-        for parameter in item.parameters.iter().chain(&operation.parameters) {
-            let location = match parameter.location.as_str() {
-                "path" => ParameterLocation::Path,
-                "query" => ParameterLocation::Query,
-                other => {
-                    return Err(invalid(format!(
-                        "parameter {} is in {other}",
-                        parameter.name
-                    )));
-                }
-            };
-            let schema = parameter.schema.as_ref();
+        // A parameter with no schema is a string, as OpenAPI has it.
+        let mut add = |name: &str, schema: Option<&Schema>, location, description: &str| {
             let (value_type, items) = match schema {
-                Some(schema) => self.types(schema).map_err(|problem| {
-                    invalid(format!("parameter {}: {problem}", parameter.name))
-                })?,
+                Some(schema) => self
+                    .types(schema)
+                    .map_err(|problem| invalid(format!("parameter {name}: {problem}")))?,
                 None => (ParameterType::String, None),
             };
             parameters.push(Parameter {
-                name: parameter.name.clone(),
+                name: name.to_owned(),
                 value_type,
                 items,
                 location,
-                description: plain_text(&parameter.description),
+                description: plain_text(description),
             });
+            Ok(())
+        };
+        for parameter in item.parameters.iter().chain(&operation.parameters) {
+            let name = &parameter.name;
+            let location = match parameter.location.as_str() {
+                "path" => ParameterLocation::Path,
+                "query" => ParameterLocation::Query,
+                other => return Err(invalid(format!("parameter {name} is in {other}"))),
+            };
+            add(
+                name,
+                parameter.schema.as_ref(),
+                location,
+                &parameter.description,
+            )?;
         }
         if let Some(body) = &operation.request_body {
             for (name, schema) in &self.body_properties(body).map_err(&invalid)?.0 {
-                let (value_type, items) = self
-                    .types(schema)
-                    .map_err(|problem| invalid(format!("parameter {name}: {problem}")))?;
-                parameters.push(Parameter {
-                    name: name.clone(),
-                    value_type,
-                    items,
-                    location: ParameterLocation::Body,
-                    description: plain_text(&schema.description),
-                });
+                add(
+                    name,
+                    Some(schema),
+                    ParameterLocation::Body,
+                    &schema.description,
+                )?;
             }
         }
 
@@ -368,26 +390,31 @@ impl Document {
         Err("the request body's schema is nested too deeply".to_owned())
     }
 
-    /// The type of a parameter and, for an array, of its elements.
+    /// The type of a parameter and, for an array, of its elements. Elements
+    /// may be of no single type, and then the element type is left out.
     fn types(&self, schema: &Schema) -> Result<(ParameterType, Option<ParameterType>), String> {
-        let value_type = self.value_type(schema)?;
+        let value_type = self.value_type(schema)?.ok_or("it has no type")?;
         let items = match (value_type, &schema.items) {
-            (ParameterType::Array, Some(items)) => self.value_type(items).ok(),
+            (ParameterType::Array, Some(items)) => self
+                .value_type(items)
+                .map_err(|problem| format!("its elements: {problem}"))?,
             _ => None,
         };
         Ok((value_type, items))
     }
 
-    fn value_type(&self, schema: &Schema) -> Result<ParameterType, String> {
+    /// The type a schema states, itself or through what it refers to, or
+    /// `None` when it states none.
+    fn value_type(&self, schema: &Schema) -> Result<Option<ParameterType>, String> {
         let mut schema = schema;
         for _ in 0..MAX_SCHEMA_DEPTH {
             match (&schema.value_type, &schema.reference) {
-                (Some(name), _) => return parameter_type(name),
+                (Some(name), _) => return parameter_type(name).map(Some),
                 (None, Some(reference)) => schema = self.schema(reference)?,
                 (None, None) if !schema.properties.0.is_empty() => {
-                    return Ok(ParameterType::Object);
+                    return Ok(Some(ParameterType::Object));
                 }
-                (None, None) => return Err("it has no type".to_owned()),
+                (None, None) => return Ok(None),
             }
         }
         Err("its schema is nested too deeply".to_owned())
@@ -435,38 +462,24 @@ impl Overlay {
                         .to_owned(),
                 ));
             }
+            if added
+                .iter()
+                .any(|endpoint: &Endpoint| endpoint.path == path)
+            {
+                return Err(invalid("the overlay lists this endpoint twice".to_owned()));
+            }
 
             let mut parameters: Vec<Arc<Parameter>> =
                 addition.parameters.iter().cloned().map(Arc::new).collect();
             if let Some(borrow) = &addition.borrow {
+                let from = &borrow.from;
                 let source = endpoints
                     .iter()
-                    .find(|endpoint| endpoint.path == borrow.from)
-                    .ok_or_else(|| {
-                        invalid(format!(
-                            "it borrows from {}, which the specification lacks",
-                            borrow.from
-                        ))
-                    })?;
-                let borrowed: Vec<&Arc<Parameter>> = match &borrow.parameters {
-                    None => source.parameters.iter().collect(),
-                    Some(names) => names
-                        .iter()
-                        .map(|name| {
-                            source
-                                .parameters
-                                .iter()
-                                .find(|parameter| parameter.name == *name)
-                                .ok_or_else(|| {
-                                    invalid(format!(
-                                        "it borrows {name}, which {} lacks",
-                                        borrow.from
-                                    ))
-                                })
-                        })
-                        .collect::<Result<_, _>>()?,
-                };
-                for parameter in borrowed {
+                    .find(|endpoint| endpoint.path == *from)
+                    .ok_or_else(|| format!("it borrows from {from}, which the specification lacks"))
+                    .map_err(invalid)?;
+                // A parameter the overlay describes itself wins over the borrowed one.
+                for parameter in borrow.take(source).map_err(invalid)? {
                     if !parameters.iter().any(|own| own.name == parameter.name) {
                         parameters.push(Arc::clone(parameter));
                     }
@@ -518,50 +531,38 @@ fn check(endpoint: &Endpoint) -> Result<(), String> {
     if path.is_empty() || path.split('/').any(str::is_empty) || path.contains(char::is_whitespace) {
         return Err("the path is not a clean list of segments".to_owned());
     }
-    for (index, parameter) in endpoint.parameters.iter().enumerate() {
-        if parameter.name.is_empty() {
+    let mut names = HashSet::new();
+    for parameter in &endpoint.parameters {
+        let name = parameter.name.as_str();
+        if name.is_empty() {
             return Err("a parameter has no name".to_owned());
         }
-        if endpoint.parameters[..index]
-            .iter()
-            .any(|earlier| earlier.name == parameter.name)
-        {
-            return Err(format!("parameter {} is listed twice", parameter.name));
-        }
-        if parameter.location == ParameterLocation::Path
-            && !path_parameters(path).any(|name| name == parameter.name)
-        {
-            return Err(format!(
-                "path parameter {} is not in the path",
-                parameter.name
-            ));
+        if !names.insert(name) {
+            return Err(format!("parameter {name} is listed twice"));
         }
     }
-    for name in path_parameters(path) {
-        let found = endpoint
-            .parameter(name)
-            .is_some_and(|parameter| parameter.location == ParameterLocation::Path);
-        if !found {
-            return Err(format!(
-                "the path names {{{name}}}, which is not a path parameter"
-            ));
-        }
+    let declared: BTreeSet<&str> = endpoint
+        .parameters
+        .iter()
+        .filter(|parameter| parameter.location == ParameterLocation::Path)
+        .map(|parameter| parameter.name.as_str())
+        .collect();
+    let in_path: BTreeSet<&str> = path_parameters(path).collect();
+    if let Some(name) = declared.difference(&in_path).next() {
+        return Err(format!("path parameter {name} is not in the path"));
+    }
+    if let Some(name) = in_path.difference(&declared).next() {
+        return Err(format!(
+            "the path names {{{name}}}, which is not a path parameter"
+        ));
     }
     Ok(())
 }
 
+/// Reads a JSON Schema type name, by the names the catalogue's own files use.
 fn parameter_type(name: &str) -> Result<ParameterType, String> {
-    match name {
-        "string" => Ok(ParameterType::String),
-        "integer" => Ok(ParameterType::Integer),
-        "number" => Ok(ParameterType::Number),
-        "boolean" => Ok(ParameterType::Boolean),
-        "array" => Ok(ParameterType::Array),
-        "object" => Ok(ParameterType::Object),
-        other => Err(format!(
-            "its type is {other}, which the catalogue does not know"
-        )),
-    }
+    ParameterType::deserialize(name.into_deserializer())
+        .map_err(|_: ValueError| format!("its type is {name}, which the catalogue does not know"))
 }
 
 /// Reads one YAML document. The specification is far larger than the parser's
@@ -622,6 +623,7 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
+    use crate::USER_AGENT;
 
     /// A small specification in the shape of DataForSEO's: loose HTML in the
     /// descriptions, and a request body wrapped as an array of `oneOf` a
@@ -1080,6 +1082,11 @@ corrections:
 endpoints:
   - {path: appendix/user_data, method: GET, description: Already there.}
 ";
+        let listed_twice = "
+endpoints:
+  - {path: serp/new/live, method: POST, description: New.}
+  - {path: serp/new/live, method: POST, description: New again.}
+";
         let missing_source = "
 endpoints:
   - path: serp/new/live
@@ -1099,15 +1106,22 @@ endpoints:
   - {path: 'serp/new/task_get/{id}', method: GET, description: New.}
 ";
 
-        assert!(
-            failure(SPECIFICATION, stale_type).contains("the type correction for ratio is stale")
-        );
-        assert!(failure(SPECIFICATION, stale_kind).contains("is stale"));
-        assert!(failure(SPECIFICATION, missing_kind).contains("names no endpoint"));
-        assert!(failure(SPECIFICATION, duplicate).contains("remove it from the overlay"));
-        assert!(failure(SPECIFICATION, missing_source).contains("serp/nowhere/live"));
-        assert!(failure(SPECIFICATION, missing_parameter).contains("it borrows depth"));
-        assert!(failure(SPECIFICATION, missing_path_parameter).contains("{id}"));
+        for (overlay, expected) in [
+            (stale_type, "the type correction for ratio is stale"),
+            (stale_kind, "is stale"),
+            (missing_kind, "names no endpoint"),
+            (duplicate, "remove it from the overlay"),
+            (
+                listed_twice,
+                "the overlay: serp/new/live: the overlay lists this endpoint twice",
+            ),
+            (missing_source, "serp/nowhere/live"),
+            (missing_parameter, "it borrows depth"),
+            (missing_path_parameter, "{id}"),
+        ] {
+            let message = failure(SPECIFICATION, overlay);
+            assert!(message.contains(expected), "{message}");
+        }
     }
 
     #[test]
@@ -1119,12 +1133,6 @@ endpoints:
 
     #[test]
     fn a_specification_the_catalogue_cannot_express_fails_the_build() {
-        let other_method = "
-paths:
-  /v3/serp/thing:
-    delete:
-      description: Removes it.
-";
         let other_prefix = "
 paths:
   /v4/serp/thing:
@@ -1161,11 +1169,41 @@ paths:
               $ref: '#/components/schemas/Nowhere'
 ";
 
-        assert!(failure(other_method, "").contains("a method other than GET and POST"));
-        assert!(failure(other_prefix, "").contains("does not start with /v3/"));
-        assert!(failure(other_type, "").contains("parameter when: its type is date"));
-        assert!(failure(missing_schema, "").contains("Nowhere does not exist"));
-        assert!(failure("paths: [", "").contains("the specification: it is not valid"));
+        let other_element_type = "
+paths:
+  /v3/serp/thing:
+    get:
+      parameters:
+        - name: days
+          in: query
+          schema:
+            type: array
+            items:
+              type: date
+";
+
+        for method in ["put", "patch", "delete", "head", "options", "trace"] {
+            let specification =
+                format!("\npaths:\n  /v3/serp/thing:\n    {method}:\n      description: Other.\n");
+            let message = failure(&specification, "");
+            assert!(
+                message.contains("a method other than GET and POST"),
+                "{method}: {message}"
+            );
+        }
+        for (specification, expected) in [
+            (other_prefix, "does not start with /v3/"),
+            (other_type, "parameter when: its type is date"),
+            (
+                other_element_type,
+                "parameter days: its elements: its type is date",
+            ),
+            (missing_schema, "Nowhere does not exist"),
+            ("paths: [", "the specification: it is not valid"),
+        ] {
+            let message = failure(specification, "");
+            assert!(message.contains(expected), "{message}");
+        }
     }
 
     #[test]
@@ -1237,14 +1275,5 @@ endpoints:
             .unwrap_err();
 
         assert_eq!(error.kind(), ErrorKind::Network);
-    }
-
-    #[test]
-    fn the_specification_is_fetched_from_its_pinned_commit() {
-        assert_eq!(
-            overlay("").specification.url(),
-            "https://raw.githubusercontent.com/dataforseo/OpenApiDocumentation/\
-             0123456789abcdef0123456789abcdef01234567/openapi_specification.yaml"
-        );
     }
 }

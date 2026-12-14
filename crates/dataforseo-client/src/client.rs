@@ -4,6 +4,8 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::{Error, ErrorKind};
@@ -40,7 +42,10 @@ impl Host {
 }
 
 /// The HTTP method of an endpoint. DataForSEO endpoints are GET or POST.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+///
+/// In the catalogue's files it is written `GET` or `POST`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
 pub enum Method {
     /// `GET`, sent without a body.
     Get,
@@ -54,15 +59,6 @@ impl Method {
         match self {
             Self::Get => "GET",
             Self::Post => "POST",
-        }
-    }
-
-    /// The method called `name`, which must be `GET` or `POST` in upper case.
-    pub fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "GET" => Some(Self::Get),
-            "POST" => Some(Self::Post),
-            _ => None,
         }
     }
 
@@ -85,7 +81,7 @@ impl fmt::Display for Method {
 /// Accepts the path with or without a leading `/` and with or without the `v3/` prefix:
 /// `serp/google/organic/live/advanced`, `/serp/…`, `v3/serp/…` and `/v3/serp/…` all give
 /// `/v3/serp/google/organic/live/advanced`.
-pub fn normalize_path(path: &str) -> String {
+pub fn normalise_path(path: &str) -> String {
     format!("/v3/{}", bare_path(path))
 }
 
@@ -114,7 +110,6 @@ impl fmt::Debug for Secret {
 ///
 /// An event never holds the credentials or the `Authorization` header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum Event<'a> {
     /// The request is about to be sent.
     Started {
@@ -193,20 +188,8 @@ impl ClientBuilder {
             Some(url) => validated_base_url(url)?,
             None => self.host.base_url().to_owned(),
         };
-        install_crypto_provider();
-        let http = reqwest::Client::builder()
-            .user_agent(USER_AGENT)
-            .timeout(self.timeout)
-            .connect_timeout(CONNECT_TIMEOUT.min(self.timeout))
-            // The API never redirects; following one could send the body somewhere else.
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|err| {
-                let message = format!("could not set up the HTTP client: {err}");
-                Error::new(ErrorKind::Unexpected, message).with_source(err)
-            })?;
         Ok(Client {
-            http,
+            http: http_client(self.timeout)?,
             host: self.host,
             base_url,
             login: self.login,
@@ -233,7 +216,7 @@ pub struct Client {
 struct Reply {
     status: u16,
     content_type: Option<String>,
-    body: Vec<u8>,
+    body: Bytes,
 }
 
 impl Client {
@@ -268,14 +251,14 @@ impl Client {
         &self.base_url
     }
 
-    /// The full URL a request for `path` goes to. See [`normalize_path`].
+    /// The full URL a request for `path` goes to. See [`normalise_path`].
     pub fn url(&self, path: &str) -> String {
-        format!("{}{}", self.base_url, normalize_path(path))
+        format!("{}{}", self.base_url, normalise_path(path))
     }
 
     /// Sends a request and checks the response's top-level status.
     ///
-    /// `path` is normalised with [`normalize_path`]. `body`, when given, is sent as JSON.
+    /// `path` is normalised with [`normalise_path`]. `body`, when given, is sent as JSON.
     /// On success every task is returned, failed ones included: check each with
     /// [`crate::Task::error`], or all at once with [`Response::check`].
     pub async fn request(
@@ -323,7 +306,7 @@ impl Client {
         Ok(Reply {
             status,
             content_type,
-            body: body.into(),
+            body,
         })
     }
 
@@ -342,6 +325,24 @@ impl Client {
     pub async fn post(&self, path: &str, body: &Value) -> Result<Response, Error> {
         self.request(Method::Post, path, Some(body)).await
     }
+}
+
+/// The HTTP stack every request of the crate goes through: rustls with the ring provider,
+/// the crate's `User-Agent`, a total and a connect timeout, and no redirects.
+pub(crate) fn http_client(timeout: Duration) -> Result<reqwest::Client, Error> {
+    install_crypto_provider();
+    reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .timeout(timeout)
+        .connect_timeout(CONNECT_TIMEOUT.min(timeout))
+        // Neither the API nor GitHub's raw files redirect; following a redirect could send
+        // the credentials and the body somewhere else.
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|err| {
+            let message = format!("could not set up the HTTP client: {err}");
+            Error::new(ErrorKind::Unexpected, message).with_source(err)
+        })
 }
 
 /// Checks a base-URL override and drops its trailing slash.
@@ -370,7 +371,7 @@ fn validated_base_url(url: &str) -> Result<String, Error> {
 /// ring has no post-quantum key exchange; switching means enabling rustls's `aws_lc_rs`
 /// feature in place of `ring` and calling `rustls::crypto::aws_lc_rs::default_provider`.
 #[allow(deprecated)]
-pub(crate) fn install_crypto_provider() {
+fn install_crypto_provider() {
     if rustls::crypto::CryptoProvider::get_default().is_none() {
         // Losing a race with another installer is fine: any installed provider works.
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -382,14 +383,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn host_base_urls() {
+    fn each_host_has_its_base_url() {
         assert_eq!(Host::Production.base_url(), "https://api.dataforseo.com");
         assert_eq!(Host::Sandbox.base_url(), "https://sandbox.dataforseo.com");
         assert_eq!(Host::default(), Host::Production);
     }
 
     #[test]
-    fn path_normalisation() {
+    fn every_form_of_a_path_normalises_to_its_v3_path() {
         let expected = "/v3/serp/google/organic/live/advanced";
         for path in [
             "serp/google/organic/live/advanced",
@@ -398,27 +399,18 @@ mod tests {
             "/v3/serp/google/organic/live/advanced",
             "//v3//serp/google/organic/live/advanced",
         ] {
-            assert_eq!(normalize_path(path), expected, "{path}");
+            assert_eq!(normalise_path(path), expected, "{path}");
         }
         assert_eq!(
-            normalize_path("appendix/user_data"),
+            normalise_path("appendix/user_data"),
             "/v3/appendix/user_data"
         );
-        assert_eq!(normalize_path("v30/x"), "/v3/v30/x");
-        assert_eq!(normalize_path("/v3"), "/v3/");
+        assert_eq!(normalise_path("v30/x"), "/v3/v30/x");
+        assert_eq!(normalise_path("/v3"), "/v3/");
         assert_eq!(
-            normalize_path("serp/google/locations/"),
+            normalise_path("serp/google/locations/"),
             "/v3/serp/google/locations"
         );
-    }
-
-    #[test]
-    fn method_names() {
-        assert_eq!(Method::from_name("GET"), Some(Method::Get));
-        assert_eq!(Method::from_name("POST"), Some(Method::Post));
-        assert_eq!(Method::from_name("post"), None);
-        assert_eq!(Method::from_name("DELETE"), None);
-        assert_eq!(Method::Post.to_string(), "POST");
     }
 
     #[test]

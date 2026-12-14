@@ -15,6 +15,8 @@ dataforseo-client = { path = "crates/dataforseo-client", version = "0.1.0" }
 # Colour on a terminal, the way clap writes it: both are in the build already.
 anstream = "1.0"
 anstyle = "1.0"
+# The type reqwest hands a response body over in.
+bytes = "1.10"
 clap = { version = "4.6", features = ["derive"] }
 # HTTP over rustls only (no OpenSSL). `rustls-no-provider` keeps aws-lc out of
 # the build; the client installs the ring provider below. HTTP/1.1 only, no

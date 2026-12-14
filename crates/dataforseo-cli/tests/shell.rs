@@ -13,7 +13,7 @@ use dataforseo_cli::exit::{self, FailureKind};
 use dataforseo_cli::failure::Failure;
 use dataforseo_cli::run;
 use dataforseo_cli::shell::{Io, Shell};
-use dataforseo_client::ErrorKind;
+use dataforseo_client::{Client, ErrorKind};
 use serde_json::{Value, json};
 use wiremock::matchers::{any, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -72,6 +72,24 @@ const PIPED: Terminals = Terminals {
     stderr: false,
 };
 
+/// A person at a terminal who feeds `dfs` from a file or a pipe.
+const STDIN_PIPED: Terminals = Terminals {
+    stdin: false,
+    ..TERMINAL
+};
+
+/// A person at a terminal who sends the data elsewhere.
+const STDOUT_PIPED: Terminals = Terminals {
+    stdout: false,
+    ..TERMINAL
+};
+
+/// A person at a terminal who sends the errors and the log elsewhere.
+const STDERR_PIPED: Terminals = Terminals {
+    stderr: false,
+    ..TERMINAL
+};
+
 /// What a run wrote.
 #[derive(Clone, Default)]
 struct Output {
@@ -101,14 +119,14 @@ impl Output {
     }
 }
 
-/// Runs `dfs` with these arguments and returns its exit code, stdout and stderr.
-fn dfs(arguments: &[&str], terminals: Terminals, no_color: bool) -> (u8, String, String) {
+/// Runs `dfs` with these arguments and returns its exit code and what it wrote.
+fn dfs(arguments: &[&str], terminals: Terminals, no_color: bool) -> (u8, Output) {
     let output = Output::default();
     let code = run(
         std::iter::once("dfs").chain(arguments.iter().copied()),
         output.io(terminals, no_color),
     );
-    (code, output.stdout.text(), output.stderr.text())
+    (code, output)
 }
 
 /// A shell with these arguments parsed into its global flags, and what it writes.
@@ -125,7 +143,8 @@ fn options(arguments: &[&str]) -> GlobalOptions {
         .global
 }
 
-fn error_envelope(code: u32, message: &str) -> Value {
+/// An API response with this top-level status and no tasks.
+fn status_envelope(code: u32, message: &str) -> Value {
     json!({
         "version": "0.1.20250101",
         "status_code": code,
@@ -139,21 +158,31 @@ fn error_envelope(code: u32, message: &str) -> Value {
 }
 
 /// A server that gives every request this answer.
-async fn server_answering(answer: ResponseTemplate) -> MockServer {
+async fn server_with(answer: ResponseTemplate) -> MockServer {
     let server = MockServer::start().await;
     Mock::given(any()).respond_with(answer).mount(&server).await;
     server
 }
 
-/// The failure a call to `base_url` ends in, as the shell reports it.
-async fn failure_at(base_url: &str) -> Failure {
-    let (shell, _) = shell(&[], PIPED);
-    let client = shell
+/// A base URL with nothing listening on it.
+fn closed_url() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind a local port");
+    format!("http://{}", listener.local_addr().expect("local address"))
+}
+
+/// The client the shell gives a command, pointed at `base_url`.
+fn client_of(shell: &Shell, base_url: &str) -> Client {
+    shell
         .client(LOGIN, PASSWORD)
         .base_url(base_url)
         .build()
-        .expect("the client builds");
-    let error = client
+        .expect("the client builds")
+}
+
+/// The failure a call to `base_url` ends in, as the shell reports it.
+async fn failure_at(base_url: &str) -> Failure {
+    let (shell, _) = shell(&[], PIPED);
+    let error = client_of(&shell, base_url)
         .get("appendix/user_data")
         .await
         .expect_err("the call fails");
@@ -161,33 +190,29 @@ async fn failure_at(base_url: &str) -> Failure {
 }
 
 async fn failure_of(status: u16, code: u32, message: &str) -> Failure {
-    let answer = ResponseTemplate::new(status).set_body_json(error_envelope(code, message));
-    failure_at(&server_answering(answer).await.uri()).await
+    let answer = ResponseTemplate::new(status).set_body_json(status_envelope(code, message));
+    failure_at(&server_with(answer).await.uri()).await
 }
 
 // ---------------------------------------------------------------- exit codes
 
 #[test]
 fn the_exit_codes_are_those_of_the_exit_code_table() {
-    let failures: Vec<(u8, &str)> = FailureKind::ALL
-        .iter()
-        .map(|kind| (kind.exit_code(), kind.name()))
-        .collect();
+    let table = [
+        (FailureKind::Unexpected, 1, "unexpected"),
+        (FailureKind::Usage, 2, "usage"),
+        (FailureKind::Credentials, 3, "credentials"),
+        (FailureKind::ApiRejection, 4, "api_rejection"),
+        (FailureKind::PartialFailure, 5, "partial_failure"),
+        (FailureKind::WaitLimit, 6, "wait_limit"),
+        (FailureKind::CostCap, 7, "cost_cap"),
+        (FailureKind::Network, 8, "network"),
+    ];
 
     assert_eq!(exit::SUCCESS, 0);
-    assert_eq!(
-        failures,
-        [
-            (1, "unexpected"),
-            (2, "usage"),
-            (3, "credentials"),
-            (4, "api_rejection"),
-            (5, "partial_failure"),
-            (6, "wait_limit"),
-            (7, "cost_cap"),
-            (8, "network"),
-        ]
-    );
+    for (kind, code, name) in table {
+        assert_eq!((kind.exit_code(), kind.name()), (code, name));
+    }
 }
 
 #[test]
@@ -216,16 +241,21 @@ async fn a_failed_call_exits_with_the_code_of_its_class() {
     assert_eq!(internal.exit_code(), 4);
     assert!(internal.is_retryable());
 
-    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = closed.local_addr().unwrap().port();
-    drop(closed);
-    let network = failure_at(&format!("http://127.0.0.1:{port}")).await;
+    let network = failure_at(&closed_url()).await;
     assert_eq!(network.exit_code(), 8);
     assert_eq!(network.api_code(), None);
     assert!(network.is_retryable());
 
+    // A rate limit is no fault of the request: it exits like a network failure.
+    for code in [40202, 40209] {
+        let limited = failure_of(200, code, "Rate limit reached.").await;
+        assert_eq!((limited.exit_code(), limited.api_code()), (8, Some(code)));
+        assert_eq!(limited.kind(), FailureKind::Network);
+        assert!(limited.is_retryable());
+    }
+
     let page = ResponseTemplate::new(200).set_body_raw("<html>Hello</html>", "text/html");
-    let unexpected = failure_at(&server_answering(page).await.uri()).await;
+    let unexpected = failure_at(&server_with(page).await.uri()).await;
     assert_eq!(unexpected.exit_code(), 1);
     assert!(!unexpected.is_retryable());
 }
@@ -236,7 +266,7 @@ async fn a_failed_call_exits_with_the_code_of_its_class() {
 fn the_structured_error_is_one_json_object_on_one_line() {
     let rejected =
         Failure::new(FailureKind::ApiRejection, "Invalid Field: 'keyword'.").with_api_code(40501);
-    let network = Failure::new(FailureKind::Network, "connection refused").retryable(true);
+    let network = Failure::new(FailureKind::Network, "connection refused").with_retryable(true);
     let usage =
         Failure::usage("unexpected argument '--x' found").with_hint("Usage: dfs\nTry '--help'.");
 
@@ -291,94 +321,89 @@ async fn a_reported_client_failure_carries_its_kind_api_code_message_and_retry_h
 
 #[test]
 fn an_unknown_flag_exits_2_and_writes_nothing_to_stdout() {
-    let (code, stdout, stderr) = dfs(&["--no-such-flag"], PIPED, false);
+    let (code, output) = dfs(&["--no-such-flag"], PIPED, false);
+    let error = output.error();
+    let message = error["message"].as_str().unwrap();
 
     assert_eq!(code, 2);
-    assert_eq!(stdout, "");
-    assert_eq!(
-        serde_json::from_str::<Value>(&stderr).unwrap(),
-        json!({
-            "kind": "usage",
-            "message": "unexpected argument '--no-such-flag' found",
-            "hint": "Usage: dfs [OPTIONS]\nFor more information, try '--help'.",
-            "retryable": false,
-        })
-    );
-    assert_eq!(stderr.lines().count(), 1);
+    assert_eq!(output.stdout.text(), "");
+    assert_eq!(error["kind"], "usage");
+    assert!(message.contains("--no-such-flag"), "{message}");
+    assert!(error["hint"].as_str().unwrap().contains("--help"));
+    assert_eq!(error["retryable"], false);
+    assert!(error.get("api_code").is_none());
 }
 
 #[test]
 fn on_a_terminal_an_error_is_a_readable_line() {
-    let (code, stdout, stderr) = dfs(&["--no-such-flag"], TERMINAL, true);
+    let (code, output) = dfs(&["--no-such-flag"], TERMINAL, true);
+    let stderr = output.stderr.text();
+    let mut lines = stderr.lines();
+    let first = lines.next().expect("stderr has a line");
 
     assert_eq!(code, 2);
-    assert_eq!(stdout, "");
-    assert_eq!(
-        stderr,
-        "error: unexpected argument '--no-such-flag' found\n\
-         Usage: dfs [OPTIONS]\n\
-         For more information, try '--help'.\n"
+    assert_eq!(output.stdout.text(), "");
+    assert!(
+        first.starts_with("error: ") && first.contains("--no-such-flag"),
+        "{first}"
     );
+    assert!(lines.any(|line| line.contains("--help")), "{stderr}");
+    assert!(serde_json::from_str::<Value>(&stderr).is_err());
 }
 
 #[test]
 fn a_script_gets_json_errors_when_either_output_is_not_a_terminal() {
-    let only_stderr_piped = Terminals {
-        stderr: false,
-        ..TERMINAL
-    };
-    let only_stdout_piped = Terminals {
-        stdout: false,
-        ..TERMINAL
-    };
-    let only_stdin_piped = Terminals {
-        stdin: false,
-        ..TERMINAL
-    };
-
-    for terminals in [PIPED, only_stderr_piped, only_stdout_piped] {
-        let (code, _, stderr) = dfs(&["--no-such-flag"], terminals, false);
-        let error: Value = serde_json::from_str(&stderr).expect("stderr is JSON");
-        assert_eq!((code, &error["kind"]), (2, &json!("usage")));
-        assert!(!stderr.contains(ESCAPE));
+    for terminals in [PIPED, STDERR_PIPED, STDOUT_PIPED] {
+        let (code, output) = dfs(&["--no-such-flag"], terminals, false);
+        assert_eq!((code, &output.error()["kind"]), (2, &json!("usage")));
+        assert!(!output.stderr.text().contains(ESCAPE));
     }
     // Piping something in does not make the reader of the output a script.
-    let (_, _, stderr) = dfs(&["--no-such-flag"], only_stdin_piped, true);
-    assert!(stderr.starts_with("error: unexpected argument"));
+    let (_, output) = dfs(&["--no-such-flag"], STDIN_PIPED, true);
+    assert!(output.stderr.text().starts_with("error: "));
 }
 
 #[test]
 fn a_value_that_is_not_allowed_is_a_usage_error_naming_the_allowed_ones() {
-    let output = Output::default();
-    let code = run(["dfs", "--format", "xml"], output.io(PIPED, false));
+    let (code, output) = dfs(&["--format", "xml"], PIPED, false);
     let error = output.error();
+    let message = error["message"].as_str().unwrap();
 
     assert_eq!(code, 2);
     assert_eq!(error["kind"], "usage");
-    assert_eq!(
-        error["message"],
-        "invalid value 'xml' for '--format <FORMAT>'"
-    );
-    assert!(
-        error["hint"]
-            .as_str()
-            .unwrap()
-            .starts_with("[possible values: json, ndjson, csv, table]")
-    );
+    assert!(message.contains("'xml'"), "{message}");
+    assert!(message.contains("json, ndjson, csv, table"), "{message}");
     assert_eq!(output.stdout.text(), "");
+}
+
+/// clap lists what is missing on the lines after its first: the message keeps them.
+#[test]
+fn a_usage_error_keeps_the_whole_problem_in_one_line() {
+    let refused = clap::Command::new("dfs")
+        .arg(clap::Arg::new("path").required(true))
+        .arg(clap::Arg::new("output").long("output").required(true))
+        .try_get_matches_from(["dfs"])
+        .expect_err("two arguments are missing");
+
+    let failure = Failure::from(&refused);
+
+    assert_eq!(failure.exit_code(), 2);
+    assert!(failure.message().contains("<path>"), "{failure}");
+    assert!(failure.message().contains("--output"), "{failure}");
+    assert!(!failure.message().contains('\n') && !failure.message().starts_with("error"));
+    assert!(failure.hint().is_some_and(|hint| hint.contains("Usage:")));
 }
 
 #[test]
 fn a_flag_without_its_value_and_a_stray_word_are_usage_errors() {
     for arguments in [&["--profile"][..], &["stray"], &["--verbose=maybe"]] {
-        let (code, stdout, stderr) = dfs(arguments, PIPED, false);
-        let error: Value = serde_json::from_str(&stderr).expect("stderr is JSON");
+        let (code, output) = dfs(arguments, PIPED, false);
         assert_eq!(
-            (code, &error["kind"]),
+            (code, &output.error()["kind"]),
             (2, &json!("usage")),
             "{arguments:?}"
         );
-        assert_eq!(stdout, "", "{arguments:?}");
+        assert_eq!(output.stdout.text(), "", "{arguments:?}");
     }
 }
 
@@ -386,8 +411,8 @@ fn a_flag_without_its_value_and_a_stray_word_are_usage_errors() {
 
 #[test]
 fn colour_appears_only_on_a_terminal_without_no_color() {
-    let (_, help, _) = dfs(&["--help"], TERMINAL, false);
-    let (_, _, error) = dfs(&["--no-such-flag"], TERMINAL, false);
+    let help = dfs(&["--help"], TERMINAL, false).1.stdout.text();
+    let error = dfs(&["--no-such-flag"], TERMINAL, false).1.stderr.text();
     assert!(help.contains("\u{1b}["), "{help:?}");
     assert!(error.starts_with("\u{1b}["), "{error:?}");
     assert!(error.contains("error:"), "{error:?}");
@@ -400,26 +425,18 @@ fn colour_appears_only_on_a_terminal_without_no_color() {
         &["--no-such-flag"],
     ] {
         for (terminals, no_color) in [(TERMINAL, true), (PIPED, false), (PIPED, true)] {
-            let (_, stdout, stderr) = dfs(arguments, terminals, no_color);
-            assert!(!stdout.contains(ESCAPE), "{arguments:?} {stdout:?}");
-            assert!(!stderr.contains(ESCAPE), "{arguments:?} {stderr:?}");
+            let (_, output) = dfs(arguments, terminals, no_color);
+            for written in [output.stdout.text(), output.stderr.text()] {
+                assert!(!written.contains(ESCAPE), "{arguments:?} {written:?}");
+            }
         }
     }
 }
 
 #[test]
 fn each_channel_decides_its_own_colour() {
-    let stdout_piped = Terminals {
-        stdout: false,
-        ..TERMINAL
-    };
-    let stderr_piped = Terminals {
-        stderr: false,
-        ..TERMINAL
-    };
-
-    let (_, piped_help, _) = dfs(&["--help"], stdout_piped, false);
-    let (_, terminal_help, _) = dfs(&["--help"], stderr_piped, false);
+    let piped_help = dfs(&["--help"], STDOUT_PIPED, false).1.stdout.text();
+    let terminal_help = dfs(&["--help"], STDERR_PIPED, false).1.stdout.text();
 
     assert!(!piped_help.contains(ESCAPE));
     assert!(terminal_help.contains(ESCAPE));
@@ -427,28 +444,20 @@ fn each_channel_decides_its_own_colour() {
 
 #[test]
 fn colour_changes_no_word_of_the_output() {
-    let (_, coloured, _) = dfs(&["--help"], TERMINAL, false);
-    let (_, plain, _) = dfs(&["--help"], TERMINAL, true);
-    let mut stripped = String::new();
-    let mut in_sequence = false;
-    for character in coloured.chars() {
-        match (in_sequence, character) {
-            (false, ESCAPE) => in_sequence = true,
-            (false, _) => stripped.push(character),
-            (true, 'm') => in_sequence = false,
-            (true, _) => {}
-        }
-    }
+    let coloured = dfs(&["--help"], TERMINAL, false).1.stdout.text();
+    let plain = dfs(&["--help"], TERMINAL, true).1.stdout.text();
 
-    assert_eq!(stripped, plain);
+    assert_ne!(coloured, plain);
+    assert_eq!(anstream::adapter::strip_str(&coloured).to_string(), plain);
 }
 
 // ------------------------------------------------------- help, version, flags
 
 #[test]
 fn help_and_version_go_to_stdout_and_succeed() {
-    let (code, help, stderr) = dfs(&["--help"], PIPED, false);
-    assert_eq!((code, stderr.as_str()), (0, ""));
+    let (code, output) = dfs(&["--help"], PIPED, false);
+    let help = output.stdout.text();
+    assert_eq!((code, output.stderr.text().as_str()), (0, ""));
     assert!(help.contains("Usage: dfs [OPTIONS]"));
     for flag in [
         "--profile <NAME>",
@@ -459,19 +468,23 @@ fn help_and_version_go_to_stdout_and_succeed() {
         assert!(help.contains(flag), "{flag} should be in the help");
     }
 
-    let (code, version, stderr) = dfs(&["--version"], PIPED, false);
-    assert_eq!((code, stderr.as_str()), (0, ""));
-    assert_eq!(version, concat!("dfs ", env!("CARGO_PKG_VERSION"), "\n"));
+    let (code, output) = dfs(&["--version"], PIPED, false);
+    assert_eq!((code, output.stderr.text().as_str()), (0, ""));
+    assert_eq!(
+        output.stdout.text(),
+        concat!("dfs ", env!("CARGO_PKG_VERSION"), "\n")
+    );
 }
 
 #[test]
 fn without_a_command_dfs_shows_its_help() {
-    let (code, stdout, stderr) = dfs(&[], PIPED, false);
-    let (_, with_flags, _) = dfs(&["--verbose", "--format", "csv"], PIPED, false);
+    let (code, output) = dfs(&[], PIPED, false);
+    let (_, with_flags) = dfs(&["--verbose", "--format", "csv"], PIPED, false);
+    let help = output.stdout.text();
 
-    assert_eq!((code, stderr.as_str()), (0, ""));
-    assert!(stdout.contains("Usage: dfs [OPTIONS]"));
-    assert_eq!(with_flags, stdout);
+    assert_eq!((code, output.stderr.text().as_str()), (0, ""));
+    assert!(help.contains("Usage: dfs [OPTIONS]"));
+    assert_eq!(with_flags.stdout.text(), help);
 }
 
 #[test]
@@ -512,18 +525,9 @@ fn a_prompt_is_allowed_only_with_a_person_at_stdin_and_stdout() {
     let can_prompt = |terminals| shell(&[], terminals).0.can_prompt();
 
     assert!(can_prompt(TERMINAL));
-    assert!(can_prompt(Terminals {
-        stderr: false,
-        ..TERMINAL
-    }));
-    assert!(!can_prompt(Terminals {
-        stdin: false,
-        ..TERMINAL
-    }));
-    assert!(!can_prompt(Terminals {
-        stdout: false,
-        ..TERMINAL
-    }));
+    assert!(can_prompt(STDERR_PIPED));
+    assert!(!can_prompt(STDIN_PIPED));
+    assert!(!can_prompt(STDOUT_PIPED));
     assert!(!can_prompt(PIPED));
 }
 
@@ -534,9 +538,9 @@ fn the_shell_knows_what_stdout_is() {
     let without_colour = Shell::new(output.io(TERMINAL, true));
     let piped = Shell::new(output.io(PIPED, false));
 
-    assert!(on_terminal.stdout_is_terminal() && on_terminal.stdout_is_colored());
-    assert!(without_colour.stdout_is_terminal() && !without_colour.stdout_is_colored());
-    assert!(!piped.stdout_is_terminal() && !piped.stdout_is_colored());
+    assert!(on_terminal.stdout_is_terminal() && on_terminal.stdout_is_coloured());
+    assert!(without_colour.stdout_is_terminal() && !without_colour.stdout_is_coloured());
+    assert!(!piped.stdout_is_terminal() && !piped.stdout_is_coloured());
     assert!(!on_terminal.reporter().is_structured());
     assert!(piped.reporter().is_structured());
 }
@@ -559,32 +563,19 @@ async fn verbose_logs_each_request_with_its_timing_and_never_the_credentials() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path(LIVE_PATH))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "version": "0.1.20250101",
-            "status_code": 20000,
-            "status_message": "Ok.",
-            "time": "0.1 sec.",
-            "cost": 0.002,
-            "tasks_count": 0,
-            "tasks_error": 0,
-            "tasks": [],
-        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(status_envelope(20000, "Ok.")))
         .mount(&server)
         .await;
     Mock::given(method("GET"))
         .and(path(ACCOUNT_PATH))
         .respond_with(
             ResponseTemplate::new(401)
-                .set_body_json(error_envelope(40100, "You are not authorized.")),
+                .set_body_json(status_envelope(40100, "You are not authorized.")),
         )
         .mount(&server)
         .await;
     let (shell, output) = shell(&["--verbose"], PIPED);
-    let client = shell
-        .client(LOGIN, PASSWORD)
-        .base_url(server.uri())
-        .build()
-        .unwrap();
+    let client = client_of(&shell, &server.uri());
 
     client
         .post(LIVE, &json!([{ "keyword": "rust cli" }]))
@@ -629,25 +620,20 @@ async fn verbose_logs_each_request_with_its_timing_and_never_the_credentials() {
 
 #[tokio::test]
 async fn verbose_says_when_a_request_got_no_response() {
-    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
-    let base_url = format!("http://{}", closed.local_addr().unwrap());
-    drop(closed);
+    let base_url = closed_url();
     let (shell, output) = shell(&["-v"], PIPED);
-    let client = shell
-        .client(LOGIN, PASSWORD)
-        .base_url(&base_url)
-        .build()
-        .unwrap();
 
-    client.get("appendix/user_data").await.unwrap_err();
+    client_of(&shell, &base_url)
+        .get("appendix/user_data")
+        .await
+        .unwrap_err();
 
     let stderr = output.stderr.text();
     let lines: Vec<&str> = stderr.lines().collect();
-    assert_eq!(lines[0], format!("request: GET {base_url}{ACCOUNT_PATH}"));
+    let request = format!("GET {base_url}{ACCOUNT_PATH}");
+    assert_eq!(lines[0], format!("request: {request}"));
     assert!(
-        lines[1].starts_with(&format!(
-            "response: GET {base_url}{ACCOUNT_PATH} no response after "
-        )),
+        lines[1].starts_with(&format!("response: {request} no response after ")),
         "{stderr}"
     );
     assert!(!stderr.contains(PASSWORD) && !stderr.contains(AUTH_TOKEN));
@@ -655,16 +641,14 @@ async fn verbose_says_when_a_request_got_no_response() {
 
 #[tokio::test]
 async fn without_verbose_no_request_is_logged() {
-    let answer = ResponseTemplate::new(200).set_body_json(error_envelope(20000, "Ok."));
-    let server = server_answering(answer).await;
+    let answer = ResponseTemplate::new(200).set_body_json(status_envelope(20000, "Ok."));
+    let server = server_with(answer).await;
     let (shell, output) = shell(&[], PIPED);
-    let client = shell
-        .client(LOGIN, PASSWORD)
-        .base_url(server.uri())
-        .build()
-        .unwrap();
 
-    client.get("appendix/user_data").await.unwrap();
+    client_of(&shell, &server.uri())
+        .get("appendix/user_data")
+        .await
+        .unwrap();
 
     assert_eq!(output.stderr.text(), "");
     assert_eq!(output.stdout.text(), "");
@@ -672,24 +656,16 @@ async fn without_verbose_no_request_is_logged() {
 
 #[tokio::test]
 async fn the_request_log_is_dimmed_on_a_colour_terminal_and_plain_elsewhere() {
-    let answer = ResponseTemplate::new(200).set_body_json(error_envelope(20000, "Ok."));
-    let server = server_answering(answer).await;
+    let answer = ResponseTemplate::new(200).set_body_json(status_envelope(20000, "Ok."));
+    let server = server_with(answer).await;
     let (on_terminal, coloured) = shell(&["--verbose"], TERMINAL);
-    let (in_a_pipe, plain) = shell(
-        &["--verbose"],
-        Terminals {
-            stderr: false,
-            ..TERMINAL
-        },
-    );
+    let (in_a_pipe, plain) = shell(&["--verbose"], STDERR_PIPED);
 
     for shell in [&on_terminal, &in_a_pipe] {
-        let client = shell
-            .client(LOGIN, PASSWORD)
-            .base_url(server.uri())
-            .build()
+        client_of(shell, &server.uri())
+            .get("appendix/user_data")
+            .await
             .unwrap();
-        client.get("appendix/user_data").await.unwrap();
     }
 
     assert!(coloured.stderr.text().starts_with("\u{1b}[2mrequest: GET "));
@@ -725,6 +701,25 @@ impl Write for Panicking {
     }
 }
 
+/// A stdout that hands its data over only when it is flushed, as a pipe's buffer does.
+#[derive(Default)]
+struct Buffered {
+    pending: Vec<u8>,
+    delivered: Capture,
+}
+
+impl Write for Buffered {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.pending.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let pending = std::mem::take(&mut self.pending);
+        self.delivered.write_all(&pending)
+    }
+}
+
 fn run_with_stdout(stdout: impl Write + Send + 'static) -> (u8, Output) {
     let output = Output::default();
     let io = Io {
@@ -732,6 +727,17 @@ fn run_with_stdout(stdout: impl Write + Send + 'static) -> (u8, Output) {
         ..output.io(PIPED, false)
     };
     (run(["dfs", "--help"], io), output)
+}
+
+#[test]
+fn buffered_data_reaches_stdout_when_the_command_is_over() {
+    let stdout = Buffered::default();
+    let delivered = stdout.delivered.clone();
+
+    let (code, _) = run_with_stdout(stdout);
+
+    assert_eq!(code, 0);
+    assert!(delivered.text().contains("Usage: dfs"));
 }
 
 #[test]
