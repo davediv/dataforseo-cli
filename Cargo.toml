@@ -11,6 +11,15 @@ repository = "https://github.com/davediv/dataforseo-cli"
 
 [workspace.dependencies]
 clap = { version = "4.6", features = ["derive"] }
+# HTTP over rustls only (no OpenSSL). `rustls-no-provider` keeps aws-lc out of
+# the build; the client installs the ring provider below. HTTP/1.1 only, no
+# system proxy lookup, no charset decoding: the API needs none of them.
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+# `preserve_order` keeps API responses in the order DataForSEO sent them.
+serde_json = { version = "1.0", features = ["preserve_order"] }
+tokio = "1.54"
+wiremock = "0.6"
 
 # Lint settings for every crate in the workspace. CI denies warnings, so a
 # `warn` here fails the build there.
