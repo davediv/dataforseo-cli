@@ -1,12 +1,7 @@
-//! `dfs`: the whole DataForSEO v3 API on the command line.
+use std::process::ExitCode;
 
-use clap::Parser;
+use dataforseo_cli::shell::Io;
 
-/// The whole DataForSEO v3 API on the command line, for AI agents and scripts.
-#[derive(Debug, Parser)]
-#[command(name = "dfs", version)]
-struct Cli {}
-
-fn main() {
-    Cli::parse();
+fn main() -> ExitCode {
+    ExitCode::from(dataforseo_cli::run(std::env::args_os(), Io::from_process()))
 }

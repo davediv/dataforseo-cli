@@ -4,9 +4,10 @@
 //! Nothing here contacts DataForSEO or spends money.
 
 use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use dataforseo_client::{Client, Error, ErrorKind, Host, Method, USER_AGENT};
+use dataforseo_client::{Client, Error, ErrorKind, Event, Host, Method, USER_AGENT};
 use serde_json::{Value, json};
 use wiremock::matchers::{any, basic_auth, body_json, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -617,4 +618,139 @@ async fn credentials_never_appear_in_debug_or_display_output() {
             source = inner.source();
         }
     }
+}
+
+/// What a listener heard: each event as its `Debug` text, and the status and time of each
+/// finished request.
+#[derive(Default)]
+struct Heard {
+    events: Vec<String>,
+    finished: Vec<(Option<u16>, Duration)>,
+}
+
+fn listening_client(base_url: &str) -> (Client, Arc<Mutex<Heard>>) {
+    let heard = Arc::new(Mutex::new(Heard::default()));
+    let sink = Arc::clone(&heard);
+    let client = Client::builder(LOGIN, PASSWORD)
+        .base_url(base_url)
+        .on_event(move |event| {
+            let mut heard = sink.lock().unwrap();
+            heard.events.push(format!("{event:?}"));
+            if let Event::Finished {
+                http_status,
+                elapsed,
+                ..
+            } = event
+            {
+                heard.finished.push((*http_status, *elapsed));
+            }
+        })
+        .build()
+        .expect("the client builds");
+    (client, heard)
+}
+
+#[tokio::test]
+async fn the_listener_hears_each_request_start_and_finish() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(LIVE_PATH))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(envelope(vec![ok_task("a", 0.002)]))
+                .set_delay(Duration::from_millis(40)),
+        )
+        .mount(&server)
+        .await;
+    let (client, heard) = listening_client(&server.uri());
+    let url = format!("{}{LIVE_PATH}", server.uri());
+
+    client
+        .post(LIVE, &json!([{ "keyword": "a" }]))
+        .await
+        .unwrap();
+
+    let heard = heard.lock().unwrap();
+    assert_eq!(heard.events.len(), 2);
+    assert_eq!(
+        heard.events[0],
+        format!("Started {{ method: Post, url: {url:?} }}")
+    );
+    assert!(
+        heard.events[1].starts_with(&format!("Finished {{ method: Post, url: {url:?}, ")),
+        "{}",
+        heard.events[1]
+    );
+    let (http_status, elapsed) = heard.finished[0];
+    assert_eq!(http_status, Some(200));
+    assert!(elapsed >= Duration::from_millis(40), "{elapsed:?}");
+}
+
+#[tokio::test]
+async fn the_listener_hears_a_rejected_request_with_its_http_status() {
+    let server = server_answering(401, error_envelope(40100, "You are not authorized.")).await;
+    let (client, heard) = listening_client(&server.uri());
+
+    client.get("appendix/user_data").await.unwrap_err();
+
+    let heard = heard.lock().unwrap();
+    assert_eq!(heard.events.len(), 2);
+    assert_eq!(heard.finished[0].0, Some(401));
+}
+
+#[tokio::test]
+async fn the_listener_hears_a_request_that_got_no_response() {
+    let (client, heard) = listening_client(&format!("http://127.0.0.1:{}", closed_port()));
+
+    client.get("appendix/user_data").await.unwrap_err();
+
+    let heard = heard.lock().unwrap();
+    assert_eq!(heard.events.len(), 2);
+    assert_eq!(heard.finished[0].0, None);
+}
+
+#[tokio::test]
+async fn events_never_hold_the_credentials() {
+    let server = server_answering(401, error_envelope(40100, "You are not authorized.")).await;
+    let (client, heard) = listening_client(&server.uri());
+
+    client
+        .post(LIVE, &json!([{ "keyword": "a" }]))
+        .await
+        .unwrap_err();
+
+    let debug = format!("{client:?} {:?}", heard.lock().unwrap().events);
+    for secret in [LOGIN, PASSWORD, AUTH_TOKEN] {
+        assert!(!debug.contains(secret), "{debug}");
+    }
+}
+
+#[tokio::test]
+async fn failures_say_whether_a_retry_may_help() {
+    let invalid = server_answering(200, error_envelope(40501, "Invalid Field: 'keyword'.")).await;
+    assert!(!error_of(&invalid).await.is_retryable());
+
+    let credentials = server_answering(401, error_envelope(40100, "You are not authorized.")).await;
+    assert!(!error_of(&credentials).await.is_retryable());
+
+    let internal = server_answering(500, error_envelope(50000, "Internal Error.")).await;
+    assert!(error_of(&internal).await.is_retryable());
+
+    let rate_limit = server_answering(200, error_envelope(40202, "Rate limit per minute.")).await;
+    assert!(error_of(&rate_limit).await.is_retryable());
+
+    let gateway = server_answering_raw(502, "<html>Bad Gateway</html>", "text/html").await;
+    assert!(error_of(&gateway).await.is_retryable());
+
+    let unreachable = Client::builder(LOGIN, PASSWORD)
+        .base_url(format!("http://127.0.0.1:{}", closed_port()))
+        .build()
+        .unwrap();
+    assert!(
+        unreachable
+            .get("appendix/user_data")
+            .await
+            .unwrap_err()
+            .is_retryable()
+    );
 }

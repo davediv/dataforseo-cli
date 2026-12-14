@@ -96,6 +96,21 @@ impl Error {
     pub fn message(&self) -> &str {
         &self.message
     }
+
+    /// Whether sending the same request again may succeed.
+    ///
+    /// True for a network failure, an HTTP 5xx answer, a rate limit, and the status codes
+    /// the API documents as temporary. False for everything a retry cannot change, such as
+    /// rejected credentials or an invalid field.
+    pub fn is_retryable(&self) -> bool {
+        self.kind == ErrorKind::Network
+            || self
+                .http_status
+                .is_some_and(|status| (500..600).contains(&status))
+            || self.api_code.is_some_and(|code| {
+                TEMPORARY_CODES.contains(&code) || RATE_LIMIT_CODES.contains(&code)
+            })
+    }
 }
 
 impl fmt::Display for Error {
@@ -129,6 +144,12 @@ impl StdError for Error {
 /// The status code DataForSEO uses for rejected credentials.
 pub(crate) const CREDENTIALS_CODE: u32 = 40100;
 
+/// The status codes the API documentation says to retry.
+const TEMPORARY_CODES: [u32; 5] = [40103, 50000, 50303, 50401, 50402];
+
+/// The status codes of the rate limits: requests per minute, and simultaneous requests.
+const RATE_LIMIT_CODES: [u32; 2] = [40202, 40209];
+
 /// Joins an error and its sources into one line, skipping repeated messages.
 fn error_chain(err: &(dyn StdError + 'static)) -> String {
     let mut parts: Vec<String> = Vec::new();
@@ -141,4 +162,37 @@ fn error_chain(err: &(dyn StdError + 'static)) -> String {
         current = e.source();
     }
     parts.join(": ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_retry_may_help_after_a_temporary_failure() {
+        for code in [40103, 50000, 50303, 50401, 50402, 40202, 40209] {
+            let error = Error::from_api_code(code, "Try again.", None);
+            assert!(error.is_retryable(), "{code}");
+        }
+        let network = Error::new(ErrorKind::Network, "connection refused");
+        assert!(network.is_retryable());
+        for status in [500, 502, 503] {
+            let error =
+                Error::new(ErrorKind::Unexpected, "not JSON").with_http_status(Some(status));
+            assert!(error.is_retryable(), "HTTP {status}");
+        }
+    }
+
+    #[test]
+    fn a_retry_cannot_help_after_a_rejection() {
+        for code in [40100, 40101, 40200, 40400, 40501, 40503] {
+            let error = Error::from_api_code(code, "No.", Some(200));
+            assert!(!error.is_retryable(), "{code}");
+        }
+        let credentials = Error::from_api_code(40100, "No.", Some(401));
+        assert!(!credentials.is_retryable());
+        let not_found = Error::new(ErrorKind::Unexpected, "not JSON").with_http_status(Some(404));
+        assert!(!not_found.is_retryable());
+        assert!(!Error::new(ErrorKind::Unexpected, "no envelope").is_retryable());
+    }
 }

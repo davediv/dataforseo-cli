@@ -1,0 +1,171 @@
+//! A failed command: what stderr says about it, and the code the process exits with.
+
+use std::any::Any;
+use std::fmt;
+
+use serde_json::{Map, Value};
+
+use crate::exit::FailureKind;
+
+/// Why a command failed.
+///
+/// It is printed once, on stderr: as one JSON object for a script ([`Failure::to_json`]),
+/// or as readable text for a person (`Display`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    kind: FailureKind,
+    api_code: Option<u32>,
+    message: String,
+    hint: Option<String>,
+    retryable: bool,
+}
+
+impl Failure {
+    /// A failure of this class. A retry is taken not to help until [`Failure::retryable`]
+    /// says otherwise.
+    pub fn new(kind: FailureKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            api_code: None,
+            message: message.into(),
+            hint: None,
+            retryable: false,
+        }
+    }
+
+    /// A mistake in how the command was written.
+    pub fn usage(message: impl Into<String>) -> Self {
+        Self::new(FailureKind::Usage, message)
+    }
+
+    /// Something the CLI did not expect.
+    pub fn unexpected(message: impl Into<String>) -> Self {
+        Self::new(FailureKind::Unexpected, message)
+    }
+
+    /// What a panic becomes: an unexpected failure that asks for a bug report.
+    pub fn from_panic(panic: &(dyn Any + Send)) -> Self {
+        let cause = panic
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("no message");
+        Self::unexpected(format!("dfs stopped on an internal error: {cause}")).with_hint(concat!(
+            "This is a bug. Please report it at ",
+            env!("CARGO_PKG_REPOSITORY"),
+            "/issues"
+        ))
+    }
+
+    /// Adds the DataForSEO status code that came with the failure.
+    pub fn with_api_code(mut self, code: u32) -> Self {
+        self.api_code = Some(code);
+        self
+    }
+
+    /// Adds what to do about the failure. Blank text adds nothing.
+    pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        let hint = hint.into();
+        self.hint = (!hint.trim().is_empty()).then_some(hint);
+        self
+    }
+
+    /// Says whether running the same command again may succeed.
+    pub fn retryable(mut self, retryable: bool) -> Self {
+        self.retryable = retryable;
+        self
+    }
+
+    /// The class of the failure.
+    pub fn kind(&self) -> FailureKind {
+        self.kind
+    }
+
+    /// The code the process exits with.
+    pub fn exit_code(&self) -> u8 {
+        self.kind.exit_code()
+    }
+
+    /// The DataForSEO status code, when the API sent one.
+    pub fn api_code(&self) -> Option<u32> {
+        self.api_code
+    }
+
+    /// What went wrong, in one line.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// What to do about it, when there is something to say.
+    pub fn hint(&self) -> Option<&str> {
+        self.hint.as_deref()
+    }
+
+    /// Whether running the same command again may succeed.
+    pub fn is_retryable(&self) -> bool {
+        self.retryable
+    }
+
+    /// The structured error: one JSON object on one line.
+    ///
+    /// `kind`, `message` and `retryable` are always there; `api_code` and `hint` only when
+    /// the failure has them.
+    pub fn to_json(&self) -> String {
+        let mut object = Map::new();
+        object.insert("kind".to_owned(), self.kind.name().into());
+        if let Some(code) = self.api_code {
+            object.insert("api_code".to_owned(), code.into());
+        }
+        object.insert("message".to_owned(), self.message.as_str().into());
+        if let Some(hint) = &self.hint {
+            object.insert("hint".to_owned(), hint.as_str().into());
+        }
+        object.insert("retryable".to_owned(), self.retryable.into());
+        Value::Object(object).to_string()
+    }
+}
+
+/// The readable form: the message with its API code, then the hint on its own lines.
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)?;
+        if let Some(code) = self.api_code {
+            write!(f, " (API code {code})")?;
+        }
+        if let Some(hint) = &self.hint {
+            write!(f, "\n{hint}")?;
+        }
+        Ok(())
+    }
+}
+
+/// A failure the client reported keeps its class, its API code and its retry hint.
+impl From<&dataforseo_client::Error> for Failure {
+    fn from(error: &dataforseo_client::Error) -> Self {
+        Self {
+            kind: error.kind().into(),
+            api_code: error.api_code(),
+            message: error.message().to_owned(),
+            hint: None,
+            retryable: error.is_retryable(),
+        }
+    }
+}
+
+impl From<dataforseo_client::Error> for Failure {
+    fn from(error: dataforseo_client::Error) -> Self {
+        Self::from(&error)
+    }
+}
+
+/// Arguments clap refused are a usage error: its first line is the message, and the rest
+/// (possible values, a tip, the usage line) is the hint.
+impl From<&clap::Error> for Failure {
+    fn from(error: &clap::Error) -> Self {
+        let text = error.render().to_string();
+        let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+        let first = lines.next().unwrap_or("the arguments are not valid");
+        let message = first.strip_prefix("error: ").unwrap_or(first);
+        Self::usage(message).with_hint(lines.collect::<Vec<_>>().join("\n"))
+    }
+}

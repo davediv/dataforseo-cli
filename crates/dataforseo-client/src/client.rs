@@ -1,7 +1,8 @@
 //! The HTTP client: host selection, credentials, path normalisation and the request call.
 
 use std::fmt;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -108,7 +109,44 @@ impl fmt::Debug for Secret {
     }
 }
 
-/// Configures a [`Client`]: host, base-URL override and timeout.
+/// What a [`Client`] tells its listener about each request, so a caller can log requests
+/// and their timings.
+///
+/// An event never holds the credentials or the `Authorization` header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Event<'a> {
+    /// The request is about to be sent.
+    Started {
+        /// The HTTP method.
+        method: Method,
+        /// The full URL the request goes to.
+        url: &'a str,
+    },
+    /// The request ended, with a response or without one.
+    Finished {
+        /// The HTTP method.
+        method: Method,
+        /// The full URL the request went to.
+        url: &'a str,
+        /// The HTTP status of the response, or `None` when no whole response arrived.
+        http_status: Option<u16>,
+        /// The time from sending the request to reading the end of the response.
+        elapsed: Duration,
+    },
+}
+
+/// The function a [`Client`] calls with each [`Event`].
+#[derive(Clone)]
+struct Listener(Arc<dyn Fn(&Event<'_>) + Send + Sync>);
+
+impl fmt::Debug for Listener {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<listener>")
+    }
+}
+
+/// Configures a [`Client`]: host, base-URL override, timeout and event listener.
 #[derive(Debug, Clone)]
 pub struct ClientBuilder {
     login: Secret,
@@ -116,6 +154,7 @@ pub struct ClientBuilder {
     host: Host,
     base_url: Option<String>,
     timeout: Duration,
+    listener: Option<Listener>,
 }
 
 impl ClientBuilder {
@@ -136,6 +175,14 @@ impl ClientBuilder {
     /// Sets the total time a request may take. [`DEFAULT_TIMEOUT`] by default.
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Calls `listener` with an [`Event`] before each request is sent and after it ends.
+    ///
+    /// The listener runs on the task that sends the request, so it should return quickly.
+    pub fn on_event(mut self, listener: impl Fn(&Event<'_>) + Send + Sync + 'static) -> Self {
+        self.listener = Some(Listener(Arc::new(listener)));
         self
     }
 
@@ -164,6 +211,7 @@ impl ClientBuilder {
             base_url,
             login: self.login,
             password: self.password,
+            listener: self.listener,
         })
     }
 }
@@ -178,6 +226,14 @@ pub struct Client {
     base_url: String,
     login: Secret,
     password: Secret,
+    listener: Option<Listener>,
+}
+
+/// A response as it came off the wire, before its envelope is read.
+struct Reply {
+    status: u16,
+    content_type: Option<String>,
+    body: Vec<u8>,
 }
 
 impl Client {
@@ -189,6 +245,7 @@ impl Client {
             host: Host::default(),
             base_url: None,
             timeout: DEFAULT_TIMEOUT,
+            listener: None,
         }
     }
 
@@ -227,9 +284,30 @@ impl Client {
         path: &str,
         body: Option<&Value>,
     ) -> Result<Response, Error> {
+        let url = self.url(path);
+        self.tell(Event::Started { method, url: &url });
+        let started = Instant::now();
+        let reply = self.exchange(method, &url, body).await;
+        self.tell(Event::Finished {
+            method,
+            url: &url,
+            http_status: reply.as_ref().ok().map(|reply| reply.status),
+            elapsed: started.elapsed(),
+        });
+        let reply = reply?;
+        response::parse(reply.status, reply.content_type.as_deref(), &reply.body)
+    }
+
+    /// Sends the request and reads the whole response.
+    async fn exchange(
+        &self,
+        method: Method,
+        url: &str,
+        body: Option<&Value>,
+    ) -> Result<Reply, Error> {
         let mut request = self
             .http
-            .request(method.to_reqwest(), self.url(path))
+            .request(method.to_reqwest(), url)
             .basic_auth(&self.login.0, Some(&self.password.0));
         if let Some(body) = body {
             request = request.json(body);
@@ -242,7 +320,17 @@ impl Client {
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
         let body = response.bytes().await.map_err(Error::from_transport)?;
-        response::parse(status, content_type.as_deref(), &body)
+        Ok(Reply {
+            status,
+            content_type,
+            body: body.into(),
+        })
+    }
+
+    fn tell(&self, event: Event<'_>) {
+        if let Some(Listener(listener)) = &self.listener {
+            listener(&event);
+        }
     }
 
     /// Sends a GET request. See [`Client::request`].
