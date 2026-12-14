@@ -1,0 +1,193 @@
+//! `dfs search`: find endpoints by what they do, in the built-in catalogue. It needs no
+//! network and no credentials.
+//!
+//! A phrase is split into words, and each endpoint scores by where it holds them: a word
+//! of its path counts most, the start of a word of its path less, its description least.
+//! A plural `s` is ignored, so `anchor` finds `anchors`. The phrase as a whole inside the
+//! path scores extra. Equal scores go to the endpoint that answers at once (Live) before
+//! the queued and reference ones, then to the shorter path.
+
+use clap::Args;
+use dataforseo_client::catalogue::{Catalogue, Endpoint, Kind};
+use serde_json::{Map, Value};
+
+use crate::failure::Failure;
+use crate::output;
+use crate::shell::Shell;
+
+/// The longest description a result carries, in characters.
+const SUMMARY_LENGTH: usize = 160;
+
+/// The flags of `dfs search`.
+#[derive(Debug, Args)]
+pub struct SearchArgs {
+    /// What the endpoint does, such as "keyword difficulty"
+    #[arg(required = true, value_name = "PHRASE")]
+    pub phrase: Vec<String>,
+
+    /// The most results to show
+    #[arg(long, value_name = "N", default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..))]
+    pub limit: u32,
+}
+
+/// Runs `dfs search`.
+pub fn execute(args: SearchArgs, shell: &mut Shell) -> Result<(), Failure> {
+    let phrase = args.phrase.join(" ");
+    let limit = usize::try_from(args.limit).unwrap_or(usize::MAX);
+    let found = search(Catalogue::embedded(), &phrase, limit);
+    if !shell.stdout_is_terminal() {
+        let rows = found
+            .iter()
+            .map(|endpoint| Value::Object(row(endpoint)))
+            .collect();
+        return output::json(shell, &Value::Array(rows));
+    }
+    if found.is_empty() {
+        shell.note(&format!("No endpoint matches \"{phrase}\"."));
+        return Ok(());
+    }
+    let mut text = String::new();
+    for endpoint in found {
+        text.push_str(&format!(
+            "{}  ({})\n    {}\n",
+            endpoint.path(),
+            endpoint.kind(),
+            summary(endpoint.description())
+        ));
+    }
+    shell.write_data(&text)
+}
+
+/// The endpoints that match `phrase`, best first, at most `limit` of them.
+pub fn search<'a>(catalogue: &'a Catalogue, phrase: &str, limit: usize) -> Vec<&'a Endpoint> {
+    let terms: Vec<String> = words(phrase).collect();
+    if terms.is_empty() {
+        return Vec::new();
+    }
+    let mut scored: Vec<(u32, usize, &Endpoint)> = catalogue
+        .endpoints()
+        .iter()
+        .filter_map(|endpoint| {
+            let (points, matched) = score(&terms, endpoint)?;
+            Some((points, matched, endpoint))
+        })
+        .collect();
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then(b.1.cmp(&a.1))
+            .then(kind_rank(a.2.kind()).cmp(&kind_rank(b.2.kind())))
+            .then(a.2.path().len().cmp(&b.2.path().len()))
+            .then(a.2.path().cmp(b.2.path()))
+    });
+    scored
+        .into_iter()
+        .take(limit)
+        .map(|(_, _, endpoint)| endpoint)
+        .collect()
+}
+
+/// How well an endpoint matches the terms: its points and how many terms it holds. `None`
+/// when it holds none.
+fn score(terms: &[String], endpoint: &Endpoint) -> Option<(u32, usize)> {
+    let path: Vec<String> = words(endpoint.path()).collect();
+    let description: Vec<String> = words(endpoint.description()).collect();
+    let mut points = 0;
+    let mut matched = 0;
+    for term in terms {
+        let found = if path.contains(term) {
+            3
+        } else if path.iter().any(|word| word.starts_with(term.as_str())) {
+            2
+        } else if description.contains(term) {
+            1
+        } else {
+            0
+        };
+        if found > 0 {
+            points += found;
+            matched += 1;
+        }
+    }
+    if matched == 0 {
+        return None;
+    }
+    if terms.len() > 1 && path.join("_").contains(&terms.join("_")) {
+        points += 2;
+    }
+    Some((points, matched))
+}
+
+/// The words of a text: lower case, split at anything but a letter or a digit, with a
+/// plural `s` dropped.
+fn words(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(|word| stem(&word.to_lowercase()))
+}
+
+/// A word without its plural `s`: `anchors` is `anchor`, while `address` and `is` stay.
+fn stem(word: &str) -> String {
+    match word.strip_suffix('s') {
+        Some(stem) if word.len() > 3 && !stem.ends_with('s') => stem.to_owned(),
+        _ => word.to_owned(),
+    }
+}
+
+/// The order of kinds among equal scores: what answers at once first.
+fn kind_rank(kind: Kind) -> u8 {
+    match kind {
+        Kind::Live => 0,
+        Kind::TaskPost => 1,
+        Kind::Other => 2,
+        Kind::Reference => 3,
+        Kind::TaskResult => 4,
+        Kind::Readiness => 5,
+    }
+}
+
+/// One result: the endpoint's path, family, kind and a one-line description.
+fn row(endpoint: &Endpoint) -> Map<String, Value> {
+    let mut row = Map::new();
+    row.insert("path".to_owned(), endpoint.path().into());
+    row.insert("family".to_owned(), endpoint.family().into());
+    row.insert("kind".to_owned(), endpoint.kind().as_str().into());
+    row.insert(
+        "description".to_owned(),
+        summary(endpoint.description()).into(),
+    );
+    row
+}
+
+/// A description in one line: its first sentence, cut to [`SUMMARY_LENGTH`] characters.
+fn summary(description: &str) -> String {
+    let line = description.lines().next().unwrap_or_default().trim();
+    let sentence = line.find(". ").map_or(line, |end| &line[..=end]);
+    if sentence.chars().count() <= SUMMARY_LENGTH {
+        return sentence.to_owned();
+    }
+    let cut: String = sentence.chars().take(SUMMARY_LENGTH - 1).collect();
+    format!("{}…", cut.trim_end())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_plural_s_is_dropped_from_words_long_enough_to_have_one() {
+        assert_eq!(stem("anchors"), "anchor");
+        assert_eq!(stem("keywords"), "keyword");
+        assert_eq!(stem("address"), "address");
+        assert_eq!(stem("ads"), "ads");
+    }
+
+    #[test]
+    fn a_summary_is_the_first_sentence_on_one_line() {
+        assert_eq!(summary("One thing. Another.\nMore."), "One thing.");
+        assert_eq!(summary("No full stop"), "No full stop");
+        let long = "word ".repeat(100);
+        let cut = summary(&long);
+        assert_eq!(cut.chars().count(), SUMMARY_LENGTH);
+        assert!(cut.ends_with('…'));
+    }
+}

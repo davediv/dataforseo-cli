@@ -5,6 +5,7 @@ pub mod account;
 pub mod auth;
 pub mod config;
 pub mod describe;
+pub mod search;
 
 use crate::cli::Command;
 use crate::failure::Failure;
@@ -17,5 +18,6 @@ pub fn execute(command: Command, shell: &mut Shell) -> Result<(), Failure> {
         Command::Auth(command) => auth::execute(command, shell),
         Command::Config(command) => config::execute(command, shell),
         Command::Describe(args) => describe::execute(args, shell),
+        Command::Search(args) => search::execute(args, shell),
     }
 }
