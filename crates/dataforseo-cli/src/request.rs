@@ -1,16 +1,23 @@
 //! Turning a generic call's arguments into one API request: its method, its path and its
 //! body.
 //!
-//! Parameters are given as `name=value`. A parameter the catalogue knows takes its value
-//! in the catalogue's type, and goes where the catalogue puts it: into the task object of
-//! the body, into a `{name}` segment of the path, or into the query string. A POST body is
-//! a list holding one task object. A whole body can be given instead, and is sent as it is.
+//! Parameters are given as `name=value`. On an endpoint in the catalogue, each name must
+//! be one of the endpoint's parameters: its value is converted to the catalogue's type,
+//! and goes where the catalogue puts it: into the task object of the body, into a
+//! `{name}` segment of the path, or into the query string. A path the catalogue does not
+//! know is sent as given, its values read as JSON where they can be and as text
+//! otherwise. A POST body is a list holding one task object. A whole body can be given
+//! instead, and is sent as it is.
 
 use dataforseo_client::catalogue::{Endpoint, ParameterLocation, ParameterType};
 use dataforseo_client::{Method, normalise_path};
 use serde_json::{Map, Number, Value};
 
 use crate::failure::Failure;
+use crate::suggest;
+
+/// How many names an unknown parameter's error suggests.
+const SUGGESTIONS: usize = 3;
 
 /// One request, ready to send.
 #[derive(Debug, Clone, PartialEq)]
@@ -29,15 +36,19 @@ struct Argument<'a> {
     value: &'a str,
 }
 
-/// Builds the request for `endpoint`, called by `path` as the user wrote it (a concrete
-/// path, or the catalogue's path with `{name}` segments for parameters to fill in).
+/// Builds the request for `path` as the user wrote it: a concrete path, or the
+/// catalogue's path with `{name}` segments for parameters to fill in.
 ///
-/// `body`, when given, is sent unchanged and no parameter may be given beside it.
+/// `endpoint` is the catalogue's entry for the path. Without one, nothing is checked: the
+/// request is a POST when it has parameters or a body, and a GET otherwise. `method`,
+/// when given, overrides the method either way. `body`, when given, is sent unchanged and
+/// no parameter may be given beside it.
 pub fn build(
-    endpoint: &Endpoint,
+    endpoint: Option<&Endpoint>,
     path: &str,
     parameters: &[String],
     body: Option<Value>,
+    method: Option<Method>,
 ) -> Result<Request, Failure> {
     let arguments = split(parameters)?;
     if body.is_some() && !arguments.is_empty() {
@@ -45,14 +56,27 @@ pub fn build(
             "give the request body with --data or as name=value parameters, not both",
         ));
     }
+    let method = method.unwrap_or(match endpoint {
+        Some(endpoint) => endpoint.method(),
+        None if body.is_some() || !arguments.is_empty() => Method::Post,
+        None => Method::Get,
+    });
 
     let mut path = bare(path);
     let mut query = Vec::new();
     let mut task = Map::new();
     for argument in &arguments {
-        let Some(parameter) = endpoint.parameter(argument.name) else {
-            task.insert(argument.name.to_owned(), inferred(argument.value));
+        let Some(endpoint) = endpoint else {
+            match method {
+                Method::Post => {
+                    task.insert(argument.name.to_owned(), inferred(argument.value));
+                }
+                Method::Get => query.push(pair(argument.name, argument.value)),
+            }
             continue;
+        };
+        let Some(parameter) = endpoint.parameter(argument.name) else {
+            return Err(unknown_parameter(endpoint, argument.name));
         };
         let value = coerced(
             argument.name,
@@ -65,11 +89,7 @@ pub fn build(
                 task.insert(argument.name.to_owned(), value);
             }
             ParameterLocation::Path => fill(&mut path, argument.name, &text_of(&value))?,
-            ParameterLocation::Query => query.push(format!(
-                "{}={}",
-                encoded(argument.name),
-                encoded(&text_of(&value))
-            )),
+            ParameterLocation::Query => query.push(pair(argument.name, &text_of(&value))),
         }
     }
     if let Some(name) = placeholder_in(&path) {
@@ -79,29 +99,47 @@ pub fn build(
             )),
         );
     }
-    if !query.is_empty() {
-        path = format!("{path}?{}", query.join("&"));
-    }
-
-    let body = match endpoint.method() {
+    let body = match method {
         Method::Post => Some(body.unwrap_or_else(|| Value::Array(vec![Value::Object(task)]))),
         Method::Get if body.is_some() || !task.is_empty() => {
-            return Err(Failure::usage(format!(
-                "{} is a GET endpoint and takes no request body",
-                endpoint.path()
-            ))
-            .with_hint(format!(
-                "See its parameters with `dfs describe {}`.",
-                endpoint.path()
-            )));
+            let failure = Failure::usage(format!(
+                "{path} is sent as a GET request, which takes no body"
+            ));
+            return Err(match endpoint {
+                Some(endpoint) => failure.with_hint(format!(
+                    "See its parameters with `dfs describe {}`.",
+                    endpoint.path()
+                )),
+                None => failure.with_hint("Send it as a POST request with --method post."),
+            });
         }
         Method::Get => None,
     };
-    Ok(Request {
-        method: endpoint.method(),
-        path,
-        body,
-    })
+    if !query.is_empty() {
+        path = format!("{path}?{}", query.join("&"));
+    }
+    Ok(Request { method, path, body })
+}
+
+/// The failure for a name that is not one of the endpoint's parameters, with the nearest
+/// names that are.
+fn unknown_parameter(endpoint: &Endpoint, name: &str) -> Failure {
+    let failure = Failure::usage(format!("{} has no parameter {name}", endpoint.path()));
+    let names = endpoint
+        .parameters()
+        .iter()
+        .map(|parameter| parameter.name.as_str());
+    let nearest = suggest::nearest(name, names, SUGGESTIONS);
+    let help = format!(
+        "See its parameters with `dfs describe {}`, or send a whole body with --data, which \
+         is not checked.",
+        endpoint.path()
+    );
+    if nearest.is_empty() {
+        failure.with_hint(help)
+    } else {
+        failure.with_hint(format!("Did you mean: {}?\n{help}", nearest.join(", ")))
+    }
 }
 
 /// Splits each `name=value` argument at its first `=`. A name may be given once.
@@ -205,6 +243,11 @@ fn bare(path: &str) -> String {
         .strip_prefix("/v3/")
         .unwrap_or(&normalised)
         .to_owned()
+}
+
+/// A `name=value` pair of a query string, both percent-encoded.
+fn pair(name: &str, value: &str) -> String {
+    format!("{}={}", encoded(name), encoded(value))
 }
 
 /// Fills the `{name}` segment of `path` with `value`.

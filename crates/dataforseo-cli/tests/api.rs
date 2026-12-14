@@ -219,6 +219,34 @@ fn a_value_of_the_wrong_type_names_the_parameter_and_its_type() {
     );
 }
 
+// ------------------------------------------------------- checks before sending
+
+#[test]
+fn an_unknown_parameter_name_suggests_the_nearest_and_sends_nothing() {
+    let server = serp_server();
+
+    let ran = dfs(&server).run(&["api", LIVE, "keywrd=x"]);
+    let error = ran.error();
+
+    assert_eq!(ran.code, 2);
+    assert_eq!(error["message"], format!("{LIVE} has no parameter keywrd"));
+    let hint = error["hint"].as_str().unwrap();
+    assert!(hint.starts_with("Did you mean: keyword"), "{hint}");
+    assert!(requests(&server).is_empty());
+}
+
+#[test]
+fn a_missing_required_parameter_is_left_for_the_api_to_reject() {
+    let answer = tasks(&[(40503, "'keyword' field is required.", 0.0, Value::Null)]);
+    let server = server_with(ok(answer));
+
+    let ran = dfs(&server).run(&["api", LIVE, "location_code=2840"]);
+
+    assert_eq!(ran.code, 4, "{}", ran.stderr);
+    let (_, _, _, body) = sent(&server);
+    assert_eq!(body, Some(json!([{"location_code": 2840}])));
+}
+
 // ------------------------------------------------------------- the output
 
 #[test]
@@ -403,4 +431,179 @@ fn sandbox_sends_requests_to_the_sandbox_host() {
         base_url_with(&["api", LIVE]),
         format!("https://api.dataforseo.com{LIVE_PATH}")
     );
+}
+
+// ------------------------------------------------- paths outside the catalogue
+
+const UNKNOWN: &str = "serp/not/a/real/path";
+const UNKNOWN_PATH: &str = "/v3/serp/not/a/real/path";
+
+#[test]
+fn a_path_outside_the_catalogue_is_sent_as_given_with_a_warning() {
+    let server = serp_server();
+
+    let ran = dfs(&server).run(&["api", UNKNOWN, "keywrd=x", "depth=20", "flag=true"]);
+    let warning = ran.stderr.lines().next().unwrap();
+
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert!(
+        warning.starts_with(&format!("warning: {UNKNOWN} is not in the catalogue")),
+        "{warning}"
+    );
+    let (method, path, query, body) = sent(&server);
+    assert_eq!(
+        (method.as_str(), path.as_str(), query),
+        ("POST", UNKNOWN_PATH, None)
+    );
+    assert_eq!(
+        body,
+        Some(json!([{"keywrd": "x", "depth": 20, "flag": true}]))
+    );
+}
+
+#[test]
+fn a_path_outside_the_catalogue_without_parameters_is_a_get() {
+    let server = serp_server();
+
+    let ran = dfs(&server).run(&["api", UNKNOWN]);
+
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let (method, path, _, body) = sent(&server);
+    assert_eq!(
+        (method.as_str(), path.as_str(), body),
+        ("GET", UNKNOWN_PATH, None)
+    );
+}
+
+#[test]
+fn a_path_outside_the_catalogue_reports_the_apis_rejection() {
+    let answer = ResponseTemplate::new(404).set_body_json(json!({
+        "version": "0.1.20250101",
+        "status_code": 40400,
+        "status_message": "Not Found.",
+        "time": "0 sec.",
+        "cost": 0,
+        "tasks_count": 0,
+        "tasks_error": 0,
+        "tasks": null,
+    }));
+    let server = server_with(answer);
+
+    let ran = dfs(&server).run(&["api", UNKNOWN]);
+
+    assert_eq!(ran.code, 4);
+    assert!(ran.stderr.starts_with("warning: "), "{}", ran.stderr);
+    assert!(ran.stderr.contains("\"api_code\":40400"), "{}", ran.stderr);
+}
+
+#[test]
+fn the_method_flag_overrides_the_method() {
+    for (arguments, method, query, body) in [
+        (
+            &["api", UNKNOWN, "id=a b", "--method", "GET"][..],
+            "GET",
+            Some("id=a%20b"),
+            None,
+        ),
+        (
+            &["api", UNKNOWN, "--method", "post"],
+            "POST",
+            None,
+            Some(json!([{}])),
+        ),
+        (
+            &["api", "appendix/user_data", "--method", "post"],
+            "POST",
+            None,
+            Some(json!([{}])),
+        ),
+    ] {
+        let server = serp_server();
+        let ran = dfs(&server).run(arguments);
+
+        assert_eq!(ran.code, 0, "{arguments:?}: {}", ran.stderr);
+        let (sent_method, _, sent_query, sent_body) = sent(&server);
+        assert_eq!(sent_method, method, "{arguments:?}");
+        assert_eq!(sent_query.as_deref(), query, "{arguments:?}");
+        assert_eq!(sent_body, body, "{arguments:?}");
+    }
+}
+
+#[test]
+fn a_get_with_a_body_is_a_usage_error() {
+    let server = serp_server();
+
+    for arguments in [
+        &["api", UNKNOWN, "--method", "get", "--data", "[{}]"][..],
+        &["api", LIVE, "keyword=x", "--method", "get"],
+        &["api", LIVE, "--method", "put"],
+    ] {
+        let ran = dfs(&server).run(arguments);
+        assert_eq!(ran.code, 2, "{arguments:?}: {}", ran.stderr);
+    }
+    assert!(requests(&server).is_empty());
+}
+
+#[test]
+fn a_mistyped_catalogue_path_is_warned_about_with_the_nearest_path() {
+    let ran = Dfs::new().run(&["api", "serp/google/organik/live/advanced", "--dry-run"]);
+
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert!(
+        ran.stderr.contains(&format!("(did you mean {LIVE}?)")),
+        "{}",
+        ran.stderr
+    );
+}
+
+// ---------------------------------------------------------------- dry run
+
+#[test]
+fn dry_run_prints_the_request_without_credentials_and_sends_nothing() {
+    let server = serp_server();
+
+    let ran = Dfs::new().server(&server).run(&[
+        "api",
+        LIVE,
+        "keyword=test",
+        "location_code=2840",
+        "--dry-run",
+    ]);
+
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(
+        ran.json(),
+        json!({
+            "method": "POST",
+            "path": LIVE_PATH,
+            "url": format!("{}{LIVE_PATH}", server.uri()),
+            "body": [{"keyword": "test", "location_code": 2840}],
+        })
+    );
+    assert_eq!(ran.stderr, "");
+    assert!(requests(&server).is_empty());
+}
+
+#[test]
+fn dry_run_shows_the_sandbox_host_and_a_get_without_a_body() {
+    let ran = Dfs::new().run(&["--sandbox", "api", "appendix/user_data", "--dry-run"]);
+
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(
+        ran.json(),
+        json!({
+            "method": "GET",
+            "path": "/v3/appendix/user_data",
+            "url": "https://sandbox.dataforseo.com/v3/appendix/user_data",
+            "body": null,
+        })
+    );
+}
+
+#[test]
+fn dry_run_still_checks_the_parameters() {
+    let ran = Dfs::new().run(&["api", LIVE, "location_code=abc", "--dry-run"]);
+
+    assert_eq!(ran.code, 2);
+    assert_eq!(ran.stdout, "");
 }

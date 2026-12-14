@@ -1,4 +1,9 @@
-//! `dfs api`: the generic call, which reaches any endpoint in the catalogue.
+//! `dfs api`: the generic call, which reaches any endpoint.
+//!
+//! A call to an endpoint in the catalogue is checked before it is sent: every parameter
+//! name must be the endpoint's and every value must have its type. A path the catalogue
+//! does not know is sent as given, with a warning. `--dry-run` prints the request instead
+//! of sending it.
 //!
 //! stdout carries the unwrapped result alone: the `result` of every task, in one JSON
 //! array. stderr carries one summary line with the status, the number of tasks and items,
@@ -8,16 +13,16 @@
 use std::fs;
 use std::time::{Duration, Instant};
 
-use clap::Args;
-use dataforseo_client::catalogue::Catalogue;
-use dataforseo_client::{Response, Task};
-use serde_json::Value;
+use clap::{Args, ValueEnum};
+use dataforseo_client::catalogue::{Catalogue, Endpoint};
+use dataforseo_client::{Method, Response, Task, normalise_path};
+use serde_json::{Value, json};
 
-use crate::commands::describe;
 use crate::exit::FailureKind;
 use crate::failure::Failure;
+use crate::request::Request;
 use crate::shell::Shell;
-use crate::{credentials, output, request};
+use crate::{credentials, output, request, suggest};
 
 /// The task status that means "no search results": a success with zero rows.
 const NO_RESULTS: u32 = 40102;
@@ -27,14 +32,16 @@ const NO_RESULTS: u32 = 40102;
 #[command(after_help = "Examples:\n  \
     dfs api serp/google/organic/live/advanced keyword=\"rust cli\" location_code=2840 language_code=en\n  \
     dfs api appendix/user_data\n  \
-    dfs api serp/google/organic/live/advanced --data @tasks.json")]
+    dfs api serp/google/organic/live/advanced --data @tasks.json\n  \
+    dfs api serp/google/organic/live/advanced keyword=test --dry-run")]
 pub struct ApiArgs {
     /// The endpoint's path as the API docs write it, without /v3/, such as
     /// serp/google/organic/live/advanced
     #[arg(value_name = "PATH")]
     pub path: String,
 
-    /// The request's parameters, each converted to the type the catalogue gives it
+    /// The request's parameters. On an endpoint in the catalogue each must be one of its
+    /// parameters, and is converted to the type the catalogue gives it
     #[arg(value_name = "NAME=VALUE")]
     pub parameters: Vec<String>,
 
@@ -45,19 +52,50 @@ pub struct ApiArgs {
     /// Print the entire API response, envelope included, instead of the result alone
     #[arg(long)]
     pub raw: bool,
+
+    /// Send the request with this method instead of the catalogue's. A path the catalogue
+    /// does not know is sent as POST when it has parameters or a body, and as GET otherwise
+    #[arg(long, value_enum, ignore_case = true, value_name = "METHOD")]
+    pub method: Option<MethodArg>,
+
+    /// Print the method, URL and body of the request instead of sending it. Needs no
+    /// credentials and costs nothing
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+/// An HTTP method, as `--method` takes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum MethodArg {
+    Get,
+    Post,
+}
+
+impl From<MethodArg> for Method {
+    fn from(method: MethodArg) -> Self {
+        match method {
+            MethodArg::Get => Self::Get,
+            MethodArg::Post => Self::Post,
+        }
+    }
 }
 
 /// Runs `dfs api`.
 pub fn execute(args: ApiArgs, shell: &mut Shell) -> Result<(), Failure> {
     let catalogue = Catalogue::embedded();
-    let endpoint = catalogue
-        .get(&args.path)
-        .ok_or_else(|| describe::unknown_path(catalogue, &args.path))?;
+    let endpoint = catalogue.get(&args.path);
+    if endpoint.is_none() {
+        shell.warn(&not_in_catalogue(catalogue, &args.path));
+    }
     let body = match &args.data {
         Some(data) => Some(read_body(shell, data)?),
         None => None,
     };
-    let request = request::build(endpoint, &args.path, &args.parameters, body)?;
+    let method = args.method.map(Method::from);
+    let request = request::build(endpoint, &args.path, &args.parameters, body, method)?;
+    if args.dry_run {
+        return dry_run(shell, &request);
+    }
 
     let client = credentials::client(shell)?;
     let started = Instant::now();
@@ -97,6 +135,33 @@ pub fn execute(args: ApiArgs, shell: &mut Shell) -> Result<(), Failure> {
         Some(code) => partial.with_api_code(code),
         None => partial,
     })
+}
+
+/// The warning for a path the catalogue does not hold, naming the nearest path it does.
+fn not_in_catalogue(catalogue: &Catalogue, path: &str) -> String {
+    let warning = format!(
+        "{path} is not in the catalogue: it is sent as given, and its parameters are not checked"
+    );
+    let paths = catalogue.endpoints().iter().map(Endpoint::path);
+    match suggest::nearest(path, paths, 1).first() {
+        Some(nearest) => format!("{warning} (did you mean {nearest}?)"),
+        None => warning,
+    }
+}
+
+/// Prints the request `--dry-run` would have sent: its method, the path and full URL it
+/// goes to, and its body (`null` for a GET).
+fn dry_run(shell: &mut Shell, request: &Request) -> Result<(), Failure> {
+    // The URL depends on the host and never on the credentials, which a dry run does not
+    // need: a client without them gives the URL a real call would use.
+    let url = shell.client("", "").build()?.url(&request.path);
+    let printed = json!({
+        "method": request.method.as_str(),
+        "path": normalise_path(&request.path),
+        "url": url,
+        "body": request.body,
+    });
+    output::json(shell, &printed)
 }
 
 /// The body `--data` gives: inline JSON, `@FILE` or `-` for stdin.

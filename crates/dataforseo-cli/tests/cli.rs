@@ -44,6 +44,18 @@ const INVOCATIONS: &[(&[&str], i32)] = &[
         ],
         2,
     ),
+    (&["api", "serp/google/organic/live/advanced", "keywrd=x"], 2),
+    (
+        &[
+            "api",
+            "serp/google/organic/live/advanced",
+            "keyword=x",
+            "--dry-run",
+        ],
+        0,
+    ),
+    (&["api", "serp/not/a/real/path", "--dry-run"], 0),
+    (&["api", "appendix/user_data", "--method", "put"], 2),
     (&["auth"], 2),
     (&["auth", "--help"], 0),
     (&["auth", "status"], 3),
