@@ -1,0 +1,150 @@
+# The gate every change passes: formatting, lints with warnings denied, and a
+# build plus the test suite on each of the six supported targets (PRD NFR-12).
+# Releases and the weekly drift check live in their own workflows.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+# A newer push to the same branch or pull request supersedes the run in flight.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Clippy runs on Linux only, so code behind `cfg(windows)` or `cfg(target_os
+  # = "macos")` never meets it. Denying rustc's own warnings in every build
+  # keeps that code warning-free too. It reaches this workspace's crates only:
+  # Cargo caps lints for dependencies.
+  RUSTFLAGS: -D warnings
+
+# Bash on every runner, Windows included, so one script works everywhere.
+# An explicit `shell: bash` also turns on `-o pipefail`.
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  fmt:
+    name: Format
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all --check
+
+  clippy:
+    name: Clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  test:
+    name: Build and test (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      # Each target runs on a hosted runner that executes it natively, so the
+      # tests run for real with no emulator. `-latest` labels are used where a
+      # free one exists for the architecture, because they are never retired.
+      # Intel macOS and arm64 Linux have no free `-latest` label, so those legs
+      # name the newest image (`macos-latest-large` is a paid larger runner).
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-apple-darwin
+            os: macos-26-intel
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-26.04-arm
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      # The cache key holds the host's rustc but not the target, so the two
+      # legs on the x86_64 Linux runner need the target in it to stay apart.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      # musl-gcc, for the C code that crates such as the TLS crypto backend
+      # compile when the target is musl.
+      - name: Install the musl C toolchain
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends musl-tools
+      - name: Build
+        run: cargo build --workspace --locked --target ${{ matrix.target }}
+      # `file` reports current musl builds as "static-pie linked", not
+      # "statically linked", so this reads the ELF itself: a static binary has
+      # no PT_INTERP program header (it asks for no dynamic loader) and no
+      # DT_NEEDED entry (it loads no shared library). A static-pie binary still
+      # has a dynamic section, for its own relocations, but nothing in it is
+      # NEEDED.
+      - name: Check that dfs is statically linked
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        env:
+          DFS_BIN: target/x86_64-unknown-linux-musl/debug/dfs
+        run: |
+          if [[ ! -f $DFS_BIN ]]; then
+            echo "::error::$DFS_BIN was not built"
+            exit 1
+          fi
+          file "$DFS_BIN" || true
+          if ! program_headers=$(readelf --program-headers --wide "$DFS_BIN"); then
+            echo "::error::readelf could not read the program headers of $DFS_BIN"
+            exit 1
+          fi
+          if ! dynamic_section=$(readelf --dynamic --wide "$DFS_BIN"); then
+            echo "::error::readelf could not read the dynamic section of $DFS_BIN"
+            exit 1
+          fi
+          if ! grep -Eq '^[[:space:]]*LOAD[[:space:]]' <<< "$program_headers"; then
+            echo "::error::$DFS_BIN has no loadable segment, so it is not an executable"
+            exit 1
+          fi
+          status=0
+          if grep -Eq '^[[:space:]]*INTERP[[:space:]]' <<< "$program_headers"; then
+            echo "::error::$DFS_BIN is dynamically linked: it has a PT_INTERP program header"
+            grep -F 'program interpreter' <<< "$program_headers" || true
+            status=1
+          fi
+          if grep -Fq '(NEEDED)' <<< "$dynamic_section"; then
+            echo "::error::$DFS_BIN is dynamically linked: it needs shared libraries"
+            grep -F '(NEEDED)' <<< "$dynamic_section"
+            status=1
+          fi
+          if (( status == 0 )); then
+            echo "$DFS_BIN is statically linked"
+          fi
+          exit "$status"
+      - name: Test
+        run: cargo test --workspace --locked --target ${{ matrix.target }}
