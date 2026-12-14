@@ -1,4 +1,5 @@
-//! The config file: named profiles with their credentials, in TOML.
+//! The config file, in TOML: named profiles with their credentials and their default
+//! location and language, and the settings every profile shares.
 //!
 //! It lives in the platform's per-user config directory ([`crate::env::Env::config_dir`])
 //! as `config.toml`. On Unix it is written readable by its owner only (mode 0600), and
@@ -24,12 +25,35 @@ const FILE_NAME: &str = "config.toml";
 /// The profile used when nothing selects another.
 pub const DEFAULT_PROFILE: &str = "default";
 
+/// The most a run may spend, in USD, unless the config file sets another cap.
+pub const DEFAULT_COST_CAP: f64 = 1.0;
+
+/// The longest a command waits for queued tasks, in seconds, unless the config file sets
+/// another limit.
+pub const DEFAULT_WAIT_LIMIT: u64 = 100;
+
+/// How many requests a bulk run sends at once, unless the config file sets another number.
+pub const DEFAULT_CONCURRENCY: u32 = 5;
+
+/// The most requests a bulk run may send at once: the API's limit of simultaneous requests
+/// on its restricted families.
+pub const MAX_CONCURRENCY: u32 = 30;
+
 /// What the config file holds.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Config {
     /// The profile used when neither `--profile` nor `DATAFORSEO_PROFILE` names one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_profile: Option<String>,
+    /// The most a run may spend, in USD.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_cap: Option<f64>,
+    /// The longest a command waits for queued tasks, in seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_limit: Option<u64>,
+    /// How many requests a bulk run sends at once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concurrency: Option<u32>,
     /// Every profile, by name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub profiles: BTreeMap<String, Profile>,
@@ -38,7 +62,7 @@ pub struct Config {
     pub other: toml::Table,
 }
 
-/// A named set of credentials.
+/// A named set of credentials and defaults.
 ///
 /// `Debug` never shows the password.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -49,9 +73,35 @@ pub struct Profile {
     /// The API password, which DataForSEO generates apart from the account's password.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
+    /// The location a command uses when it is given none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_location: Option<Location>,
+    /// The language a command uses when it is given none: a code such as `en`, or a name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_language: Option<String>,
     /// Values this version does not know, kept for the version that wrote them.
     #[serde(flatten)]
     pub other: toml::Table,
+}
+
+/// A location as the API knows it: by its numeric code, such as `2840`, or by its name,
+/// such as `United States`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Location {
+    /// A location code.
+    Code(u32),
+    /// A location name.
+    Name(String),
+}
+
+impl fmt::Display for Location {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Code(code) => write!(f, "{code}"),
+            Self::Name(name) => f.write_str(name),
+        }
+    }
 }
 
 impl Config {
@@ -78,7 +128,11 @@ impl Profile {
 
     /// Whether the profile holds nothing at all.
     pub fn is_empty(&self) -> bool {
-        self.login.is_none() && self.password.is_none() && self.other.is_empty()
+        self.login.is_none()
+            && self.password.is_none()
+            && self.default_location.is_none()
+            && self.default_language.is_none()
+            && self.other.is_empty()
     }
 }
 
@@ -87,6 +141,8 @@ impl fmt::Debug for Profile {
         f.debug_struct("Profile")
             .field("login", &self.login)
             .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("default_location", &self.default_location)
+            .field("default_language", &self.default_language)
             .field("other", &self.other)
             .finish()
     }
@@ -249,11 +305,31 @@ login = "home@example.com"
     }
 
     #[test]
+    fn a_location_is_a_code_or_a_name() {
+        let config: Config = toml::from_str(
+            "[profiles.a]\ndefault_location = 2840\n[profiles.b]\ndefault_location = \"Jakarta\"\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            config.profiles["a"].default_location,
+            Some(Location::Code(2840))
+        );
+        assert_eq!(
+            config.profiles["b"].default_location,
+            Some(Location::Name("Jakarta".to_owned()))
+        );
+        let text = toml::to_string_pretty(&config).unwrap();
+        assert!(text.contains("default_location = 2840"), "{text}");
+        assert!(text.contains("default_location = \"Jakarta\""), "{text}");
+    }
+
+    #[test]
     fn a_profile_never_shows_its_password_in_debug() {
         let profile = Profile {
             login: Some("me@example.com".to_owned()),
             password: Some("hunter2".to_owned()),
-            other: toml::Table::new(),
+            ..Profile::default()
         };
         let debug = format!("{profile:?}");
         assert!(

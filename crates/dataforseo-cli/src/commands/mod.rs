@@ -2,6 +2,7 @@
 //! the command does.
 
 pub mod auth;
+pub mod config;
 
 use crate::cli::Command;
 use crate::failure::Failure;
@@ -11,5 +12,6 @@ use crate::shell::Shell;
 pub fn execute(command: Command, shell: &mut Shell) -> Result<(), Failure> {
     match command {
         Command::Auth(command) => auth::execute(command, shell),
+        Command::Config(command) => config::execute(command, shell),
     }
 }

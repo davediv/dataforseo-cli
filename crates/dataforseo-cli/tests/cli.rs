@@ -35,6 +35,10 @@ const INVOCATIONS: &[(&[&str], i32)] = &[
     (&["auth", "logout"], 0),
     (&["auth", "login", "--password", "x"], 2),
     (&["auth", "login", "--login", "me@example.com"], 2),
+    (&["config", "list"], 0),
+    (&["config", "get", "cost-cap"], 0),
+    (&["config", "set", "cost-cap", "-1"], 2),
+    (&["config", "set", "colour", "blue"], 2),
 ];
 
 /// The longest any of these invocations may run before it counts as waiting for input.
