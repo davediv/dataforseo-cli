@@ -19,6 +19,8 @@ pub mod exit;
 pub mod failure;
 pub mod output;
 pub mod shell;
+pub mod suggest;
+pub mod trimmed;
 
 use std::cell::Cell;
 use std::ffi::OsString;

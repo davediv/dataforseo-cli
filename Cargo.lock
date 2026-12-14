@@ -236,6 +236,7 @@ dependencies = [
  "rpassword",
  "serde",
  "serde_json",
+ "strsim",
  "tempfile",
  "tokio",
  "toml",

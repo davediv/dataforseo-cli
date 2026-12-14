@@ -6,6 +6,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use crate::commands::auth::AuthCommand;
 use crate::commands::config::ConfigCommand;
+use crate::commands::describe::DescribeArgs;
 
 /// The whole DataForSEO v3 API on the command line, for AI agents and scripts.
 #[derive(Debug, Parser)]
@@ -30,6 +31,8 @@ pub enum Command {
     /// limit, concurrency and default profile
     #[command(subcommand)]
     Config(ConfigCommand),
+    /// Show one endpoint's method, family, kind and parameters, offline
+    Describe(DescribeArgs),
 }
 
 /// The flags every command accepts, before or after the command's name.

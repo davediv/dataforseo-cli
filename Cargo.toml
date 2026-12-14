@@ -32,6 +32,8 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
 # The YAML parser of the catalogue generator. It is never part of `dfs`.
 serde-saphyr = { version = "3.1", default-features = false, features = ["deserialize"] }
+# Edit distance, for "did you mean" suggestions. clap's own suggestions build it already.
+strsim = "0.11"
 # Throwaway config directories in tests.
 tempfile = "3.27"
 tokio = "1.54"
