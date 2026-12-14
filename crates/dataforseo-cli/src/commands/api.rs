@@ -26,8 +26,9 @@ use serde_json::{Map, Value, json};
 use crate::exit::FailureKind;
 use crate::failure::Failure;
 use crate::request::Request;
+use crate::shape::{Shape, ShapeArgs};
 use crate::shell::Shell;
-use crate::{credentials, output, request, suggest, trimmed};
+use crate::{credentials, request, suggest, trimmed};
 
 /// The task status that means "no search results": a success with zero rows.
 const NO_RESULTS: u32 = 40102;
@@ -75,6 +76,9 @@ pub struct ApiArgs {
     /// credentials and costs nothing
     #[arg(long)]
     pub dry_run: bool,
+
+    #[command(flatten)]
+    pub shape: ShapeArgs,
 }
 
 /// An HTTP method, as `--method` takes it.
@@ -95,6 +99,7 @@ impl From<MethodArg> for Method {
 
 /// Runs `dfs api`.
 pub fn execute(args: ApiArgs, shell: &mut Shell) -> Result<(), Failure> {
+    let shape = Shape::new(&args.shape)?;
     let catalogue = Catalogue::embedded();
     let endpoint = catalogue.get(&args.path);
     if endpoint.is_none() {
@@ -110,7 +115,7 @@ pub fn execute(args: ApiArgs, shell: &mut Shell) -> Result<(), Failure> {
         request.path = trimmed::suffixed(&request.path);
     }
     if args.dry_run {
-        return dry_run(shell, &request);
+        return dry_run(shell, &shape, &request);
     }
 
     let client = credentials::client(shell)?;
@@ -120,7 +125,7 @@ pub fn execute(args: ApiArgs, shell: &mut Shell) -> Result<(), Failure> {
     let elapsed = started.elapsed();
     let response = match answer {
         Ok(response) if is_trimmed(&response) => {
-            return print_trimmed(shell, args.raw, response.into_raw(), elapsed);
+            return print_trimmed(shell, &shape, args.raw, response.into_raw(), elapsed);
         }
         Ok(response) => response,
         // The trimmed response carries its task's status at the top, so "no search results"
@@ -128,7 +133,7 @@ pub fn execute(args: ApiArgs, shell: &mut Shell) -> Result<(), Failure> {
         // for a failed response: its status is all `--raw` can print.
         Err(error) if error.api_code() == Some(NO_RESULTS) => {
             let status = json!({"status_code": NO_RESULTS, "status_message": error.message()});
-            return print_trimmed(shell, args.raw, status, elapsed);
+            return print_trimmed(shell, &shape, args.raw, status, elapsed);
         }
         Err(error) => return Err(error.into()),
     };
@@ -140,9 +145,9 @@ pub fn execute(args: ApiArgs, shell: &mut Shell) -> Result<(), Failure> {
         .collect();
     let all_failed = !failed.is_empty() && failed.len() == response.tasks().len();
     if args.raw {
-        output::json(shell, &response.to_raw())?;
+        shape.print(shell, response.to_raw())?;
     } else if !all_failed {
-        output::json(shell, &unwrapped(&response))?;
+        shape.print(shell, unwrapped(&response))?;
     }
     let summary = Summary {
         status_code: response.status_code(),
@@ -190,7 +195,7 @@ fn not_in_catalogue(catalogue: &Catalogue, path: &str) -> String {
 
 /// Prints the request `--dry-run` would have sent: its method, the path and full URL it
 /// goes to, and its body (`null` for a GET).
-fn dry_run(shell: &mut Shell, request: &Request) -> Result<(), Failure> {
+fn dry_run(shell: &mut Shell, shape: &Shape, request: &Request) -> Result<(), Failure> {
     // The URL depends on the host and never on the credentials, which a dry run does not
     // need: a client without them gives the URL a real call would use.
     let url = shell.client("", "").build()?.url(&request.path);
@@ -200,7 +205,7 @@ fn dry_run(shell: &mut Shell, request: &Request) -> Result<(), Failure> {
         "url": url,
         "body": request.body,
     });
-    output::json(shell, &printed)
+    shape.print(shell, printed)
 }
 
 /// The body `--data` gives: inline JSON, `@FILE` or `-` for stdin.
@@ -222,48 +227,56 @@ fn is_trimmed(response: &Response) -> bool {
     response.tasks().is_empty() && response.to_raw().get("tasks").is_none()
 }
 
+/// The fields of a trimmed response that describe its task rather than hold its result.
+const SERVICE_FIELDS: [&str; 3] = ["id", "status_code", "status_message"];
+
 /// Prints a trimmed response, which is one task: its result is the response without the
-/// service fields `id`, `status_code` and `status_message`.
+/// service fields.
 fn print_trimmed(
     shell: &mut Shell,
+    shape: &Shape,
     raw: bool,
     response: Value,
     elapsed: Duration,
 ) -> Result<(), Failure> {
-    if raw {
-        output::json(shell, &response)?;
-    }
-    let mut result = match response {
-        Value::Object(fields) => fields,
-        _ => Map::new(),
-    };
-    let status_code = result.remove("status_code");
-    let status_message = result.remove("status_message");
-    result.remove("id");
-    let results = if result.is_empty() {
-        Vec::new()
-    } else {
-        vec![Value::Object(result)]
-    };
+    let has_result = response.as_object().is_some_and(|fields| {
+        fields
+            .keys()
+            .any(|key| !SERVICE_FIELDS.contains(&key.as_str()))
+    });
     let summary = Summary {
-        status_code: status_code
-            .and_then(|code| code.as_u64())
+        status_code: response["status_code"]
+            .as_u64()
             .and_then(|code| u32::try_from(code).ok())
             .unwrap_or_default(),
-        status_message: status_message
-            .as_ref()
-            .and_then(Value::as_str)
-            .unwrap_or_default(),
+        status_message: response["status_message"].as_str().unwrap_or_default(),
         tasks: 1,
         failed: 0,
-        items: results.iter().map(items_of).sum(),
+        items: if has_result { items_of(&response) } else { 0 },
         cost: None,
         elapsed,
-    };
-    if !raw {
-        output::json(shell, &Value::Array(results))?;
     }
-    shell.note(&summary.to_string());
+    .to_string();
+
+    let printed = if raw {
+        response
+    } else {
+        let mut result = match response {
+            Value::Object(fields) => fields,
+            _ => Map::new(),
+        };
+        for field in SERVICE_FIELDS {
+            result.remove(field);
+        }
+        let results = if result.is_empty() {
+            Vec::new()
+        } else {
+            vec![Value::Object(result)]
+        };
+        Value::Array(results)
+    };
+    shape.print(shell, printed)?;
+    shell.note(&summary);
     Ok(())
 }
 

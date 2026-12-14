@@ -767,3 +767,128 @@ fn a_trimmed_response_that_failed_exits_4() {
     assert_eq!(ran.error()["api_code"], 40501);
     assert_eq!(ran.stdout, "");
 }
+
+// --------------------------------------------------------------- fields and jq
+
+#[test]
+fn fields_keep_the_named_keys_of_each_item() {
+    let server = server_with(ok(trimmed_answer()));
+
+    let ran = dfs(&server).run(&[
+        "api",
+        LIVE,
+        "keyword=rust cli",
+        "--fields",
+        "title,url,rank_absolute",
+    ]);
+
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(
+        ran.json(),
+        json!([
+            {"title": null, "url": "https://www.rust-lang.org/", "rank_absolute": 1},
+            {"title": null, "url": "https://rust-cli.github.io/book/", "rank_absolute": 2},
+        ])
+    );
+}
+
+#[test]
+fn fields_reach_nested_values_by_dotted_path() {
+    let server = serp_server();
+
+    let ran = dfs(&server).run(&[
+        "api",
+        LIVE,
+        "keyword=rust cli",
+        "--full",
+        "--fields",
+        "url,rank_changes.previous_rank_absolute",
+    ]);
+
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(
+        ran.json(),
+        json!([
+            {"url": "https://www.rust-lang.org/", "rank_changes.previous_rank_absolute": null},
+            {"url": "https://rust-cli.github.io/book/", "rank_changes.previous_rank_absolute": null},
+        ])
+    );
+}
+
+#[test]
+fn jq_filters_the_result() {
+    let server = serp_server();
+
+    let ran = dfs(&server).run(&["api", LIVE, "keyword=rust cli", "--jq", "length"]);
+
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(ran.stdout, "1\n");
+}
+
+#[test]
+fn fields_are_applied_before_jq() {
+    let server = server_with(ok(trimmed_answer()));
+
+    let ran = dfs(&server).run(&[
+        "api",
+        LIVE,
+        "keyword=x",
+        "--jq",
+        "map(keys)",
+        "--fields",
+        "url",
+    ]);
+
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(ran.json(), json!([["url"], ["url"]]));
+}
+
+#[test]
+fn a_filter_with_several_outputs_prints_one_per_line() {
+    let server = server_with(ok(trimmed_answer()));
+
+    let ran = dfs(&server).run(&["api", LIVE, "keyword=x", "--jq", ".[0].items[].url"]);
+
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(
+        ran.stdout,
+        "\"https://www.rust-lang.org/\"\n\"https://rust-cli.github.io/book/\"\n"
+    );
+}
+
+#[test]
+fn an_invalid_jq_filter_exits_2_with_the_parsers_message_and_sends_nothing() {
+    let server = serp_server();
+
+    let ran = dfs(&server).run(&["api", LIVE, "keyword=x", "--jq", ".["]);
+    let message = ran.error()["message"].as_str().unwrap().to_owned();
+
+    assert_eq!(ran.code, 2);
+    assert!(message.contains("expected closing bracket"), "{message}");
+    assert!(requests(&server).is_empty());
+}
+
+#[test]
+fn jq_runs_over_the_raw_response_and_the_dry_run() {
+    let server = serp_server();
+    let ran = dfs(&server).run(&[
+        "api",
+        LIVE,
+        "keyword=x",
+        "--full",
+        "--raw",
+        "--jq",
+        ".tasks_count",
+    ]);
+    assert_eq!(ran.stdout, "1\n", "{}", ran.stderr);
+
+    let ran = Dfs::new().run(&[
+        "api",
+        LIVE,
+        "keyword=x",
+        "--dry-run",
+        "--jq",
+        ".body[0].keyword",
+    ]);
+    assert_eq!(ran.stdout, "\"x\"\n", "{}", ran.stderr);
+}

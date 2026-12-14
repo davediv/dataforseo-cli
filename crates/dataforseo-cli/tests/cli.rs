@@ -64,6 +64,20 @@ const INVOCATIONS: &[(&[&str], i32)] = &[
         ],
         0,
     ),
+    (
+        &["api", "serp/google/organic/live/advanced", "--jq", ".["],
+        2,
+    ),
+    (
+        &[
+            "api",
+            "serp/google/organic/live/advanced",
+            "--dry-run",
+            "--fields",
+            "method",
+        ],
+        0,
+    ),
     (&["api", "appendix/user_data", "--method", "put"], 2),
     (&["auth"], 2),
     (&["auth", "--help"], 0),
@@ -244,4 +258,20 @@ fn no_invocation_waits_for_input() {
         let output = child.wait_with_output().expect("the output can be read");
         check(args, *code, &output);
     }
+}
+
+#[test]
+fn the_jq_filter_needs_no_jq_on_the_path() {
+    let args = [
+        "api",
+        "serp/google/organic/live/advanced",
+        "keyword=x",
+        "--dry-run",
+        "--jq",
+        "[.method, (.body | length)]",
+    ];
+    let output = command(&args).env("PATH", "").output().expect("dfs runs");
+
+    check(&args, 0, &output);
+    assert_eq!(text(&output.stdout), "[\"POST\",1]\n");
 }

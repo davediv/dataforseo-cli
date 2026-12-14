@@ -25,6 +25,11 @@ dirs = "7.0"
 # system proxy lookup, no charset decoding: the API needs none of them.
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
+# The built-in jq filter of `--jq`: the interpreter, jq's standard library, and its
+# JSON values. No external jq is needed.
+jaq-core = "3.1"
+jaq-json = "2.0"
+jaq-std = "3.0"
 # The hidden password prompt of `dfs auth login`.
 rpassword = "7.5"
 serde = { version = "1.0", features = ["derive"] }
