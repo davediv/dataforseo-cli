@@ -8,6 +8,7 @@ use std::process::{self, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use dataforseo_cli::env::Env;
 use dataforseo_cli::shell::Io;
 use serde_json::Value;
 
@@ -27,6 +28,13 @@ const INVOCATIONS: &[(&[&str], i32)] = &[
     (&["--profile"], 2),
     (&["--no-such-flag"], 2),
     (&["stray"], 2),
+    (&["auth"], 2),
+    (&["auth", "--help"], 0),
+    (&["auth", "status"], 3),
+    (&["auth", "--profile", "work", "status"], 3),
+    (&["auth", "logout"], 0),
+    (&["auth", "login", "--password", "x"], 2),
+    (&["auth", "login", "--login", "me@example.com"], 2),
 ];
 
 /// The longest any of these invocations may run before it counts as waiting for input.
@@ -34,12 +42,18 @@ const PATIENCE: Duration = Duration::from_secs(20);
 
 fn command(args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_dfs"));
-    // Colour settings of whoever runs the tests must not reach the binary.
+    // Colour settings and credentials of whoever runs the tests must not reach the binary,
+    // and neither must their config file: this directory is never created.
+    let config_dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("no-config");
     command
         .args(args)
         .env_remove("NO_COLOR")
         .env_remove("CLICOLOR_FORCE")
-        .env_remove("FORCE_COLOR");
+        .env_remove("FORCE_COLOR")
+        .env_remove("DATAFORSEO_LOGIN")
+        .env_remove("DATAFORSEO_PASSWORD")
+        .env_remove("DATAFORSEO_PROFILE")
+        .env("DATAFORSEO_CONFIG_DIR", config_dir);
     command
 }
 
@@ -125,12 +139,14 @@ impl Write for Panicking {
 fn a_panic_reaches_a_script_as_one_json_error() {
     if std::env::var_os(PANICKING_CHILD).is_some() {
         let io = Io {
+            stdin: Box::new(io::empty()),
             stdout: Box::new(Panicking),
             stderr: Box::new(io::stderr()),
             stdin_is_terminal: false,
             stdout_is_terminal: false,
             stderr_is_terminal: false,
             no_color: false,
+            env: Env::new(),
         };
         process::exit(dataforseo_cli::run_process(["dfs", "--help"], io).into());
     }

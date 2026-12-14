@@ -11,8 +11,13 @@
 //! [`run_process`], which is `run` for a process of its own.
 
 pub mod cli;
+pub mod commands;
+pub mod config;
+pub mod credentials;
+pub mod env;
 pub mod exit;
 pub mod failure;
+pub mod output;
 pub mod shell;
 
 use std::cell::Cell;
@@ -94,6 +99,9 @@ where
     };
     shell.set_options(cli.global);
 
-    // No command was given: show what there is.
-    shell.print(&Cli::command().render_help())
+    match cli.command {
+        Some(command) => commands::execute(command, shell),
+        // No command was given: show what there is.
+        None => shell.print(&Cli::command().render_help()),
+    }
 }

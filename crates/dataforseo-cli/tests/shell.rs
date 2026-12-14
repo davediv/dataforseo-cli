@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use clap::Parser;
 use dataforseo_cli::cli::{Cli, Format, GlobalOptions};
+use dataforseo_cli::env::Env;
 use dataforseo_cli::exit::{self, FailureKind};
 use dataforseo_cli::failure::Failure;
 use dataforseo_cli::run;
@@ -100,12 +101,14 @@ struct Output {
 impl Output {
     fn io(&self, terminals: Terminals, no_color: bool) -> Io {
         Io {
+            stdin: Box::new(io::empty()),
             stdout: Box::new(self.stdout.clone()),
             stderr: Box::new(self.stderr.clone()),
             stdin_is_terminal: terminals.stdin,
             stdout_is_terminal: terminals.stdout,
             stderr_is_terminal: terminals.stderr,
             no_color,
+            env: Env::new(),
         }
     }
 

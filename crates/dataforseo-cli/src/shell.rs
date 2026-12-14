@@ -6,7 +6,8 @@
 //! - Nothing prompts unless both stdin and stdout are terminals.
 
 use std::env;
-use std::io::{self, BufWriter, ErrorKind, IsTerminal, Write};
+use std::future::Future;
+use std::io::{self, BufWriter, ErrorKind, IsTerminal, Read, Write};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use anstream::AutoStream;
@@ -16,12 +17,18 @@ use clap::builder::StyledStr;
 use dataforseo_client::{Client, ClientBuilder, Event};
 
 use crate::cli::GlobalOptions;
+use crate::env::Env;
 use crate::failure::Failure;
 
 /// The label of a failure on a colour terminal.
 const ERROR_STYLE: Style = Style::new()
     .bold()
     .fg_color(Some(anstyle::Color::Ansi(AnsiColor::Red)));
+
+/// The label of a warning on a colour terminal.
+const WARNING_STYLE: Style = Style::new()
+    .bold()
+    .fg_color(Some(anstyle::Color::Ansi(AnsiColor::Yellow)));
 
 /// The request log on a colour terminal: there, but out of the way.
 const LOG_STYLE: Style = Style::new().dimmed();
@@ -34,6 +41,8 @@ const STDOUT_BUFFER: usize = 64 * 1024;
 /// [`Io::from_process`] describes the real process. A test builds its own to capture the
 /// output and to stand in for a terminal.
 pub struct Io {
+    /// Where a command reads input it is told to read, such as a password piped in.
+    pub stdin: Box<dyn Read + Send>,
     /// Where data goes.
     pub stdout: Box<dyn Write + Send>,
     /// Where everything else goes.
@@ -46,6 +55,8 @@ pub struct Io {
     pub stderr_is_terminal: bool,
     /// Whether `NO_COLOR` asks for no colour: it is set, and not to the empty string.
     pub no_color: bool,
+    /// The variables and directories of the environment.
+    pub env: Env,
 }
 
 impl Io {
@@ -55,6 +66,7 @@ impl Io {
         let stdout_is_terminal = io::stdout().is_terminal();
         let stderr_is_terminal = io::stderr().is_terminal();
         Self {
+            stdin: Box::new(io::stdin()),
             stdout: if stdout_is_terminal {
                 stream(io::stdout(), coloured(stdout_is_terminal, no_color))
             } else {
@@ -67,6 +79,7 @@ impl Io {
             stdout_is_terminal,
             stderr_is_terminal,
             no_color,
+            env: Env::from_process(),
         }
     }
 }
@@ -92,6 +105,8 @@ where
 /// What a command works with: the global flags, the two channels and what they are.
 pub struct Shell {
     options: GlobalOptions,
+    env: Env,
+    stdin: Box<dyn Read + Send>,
     stdout: Box<dyn Write + Send>,
     stdout_is_terminal: bool,
     stdout_coloured: bool,
@@ -104,6 +119,8 @@ impl Shell {
     pub fn new(io: Io) -> Self {
         Self {
             options: GlobalOptions::default(),
+            env: io.env,
+            stdin: io.stdin,
             stdout: io.stdout,
             stdout_is_terminal: io.stdout_is_terminal,
             stdout_coloured: coloured(io.stdout_is_terminal, io.no_color),
@@ -127,12 +144,31 @@ impl Shell {
         &self.options
     }
 
+    /// The environment the run was started in.
+    pub fn env(&self) -> &Env {
+        &self.env
+    }
+
+    /// Reads the whole of stdin as text.
+    pub fn read_stdin(&mut self) -> Result<String, Failure> {
+        let mut text = String::new();
+        self.stdin
+            .read_to_string(&mut text)
+            .map_err(|error| Failure::usage(format!("cannot read stdin: {error}")))?;
+        Ok(text)
+    }
+
     /// Where a command writes its data, and nothing else.
     ///
     /// A stdout that is not a terminal is buffered: the data reaches its reader when the
     /// buffer fills and when the command is over.
     pub fn stdout(&mut self) -> &mut (dyn Write + Send) {
         &mut *self.stdout
+    }
+
+    /// Writes data to stdout. A reader that stopped listening is not a failure.
+    pub fn write_data(&mut self, text: &str) -> Result<(), Failure> {
+        delivered(self.stdout.write_all(text.as_bytes()))
     }
 
     /// Hands buffered data to stdout. [`crate::run`] does it when the command is over.
@@ -155,6 +191,27 @@ impl Shell {
         self.stdin_is_terminal && self.stdout_is_terminal
     }
 
+    /// Asks a question on stderr and reads the answer, one line, from stdin. Only for a
+    /// command that [`Shell::can_prompt`].
+    pub fn ask(&mut self, question: &str) -> Result<String, Failure> {
+        self.reporter.write(question);
+        let mut line = Vec::new();
+        let mut byte = [0_u8];
+        // Byte by byte, so nothing after the answer is taken from stdin.
+        loop {
+            match self.stdin.read(&mut byte) {
+                Ok(0) => break,
+                Ok(_) if byte[0] == b'\n' => break,
+                Ok(_) => line.push(byte[0]),
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) => return Err(Failure::usage(format!("cannot read stdin: {error}"))),
+            }
+        }
+        let answer =
+            String::from_utf8(line).map_err(|_| Failure::usage("the answer is not valid UTF-8"))?;
+        Ok(answer.trim_end_matches('\r').to_owned())
+    }
+
     /// The handle to stderr, for reporting from where the shell cannot be borrowed.
     pub fn reporter(&self) -> Reporter {
         self.reporter.clone()
@@ -163,6 +220,16 @@ impl Shell {
     /// Prints a failure on stderr. See [`Reporter::report`].
     pub fn report(&self, failure: &Failure) {
         self.reporter.report(failure);
+    }
+
+    /// Prints a warning on stderr. See [`Reporter::warn`].
+    pub fn warn(&self, text: &str) {
+        self.reporter.warn(text);
+    }
+
+    /// Prints a line for the reader on stderr, such as what a command did.
+    pub fn note(&self, text: &str) {
+        self.reporter.line(text);
     }
 
     /// Writes help or version text to stdout, styled only where stdout shows colour.
@@ -177,12 +244,24 @@ impl Shell {
     /// Starts a client for these credentials. With `--verbose` it logs every request and
     /// its timing to stderr; the log never holds the credentials.
     pub fn client(&self, login: impl Into<String>, password: impl Into<String>) -> ClientBuilder {
-        let builder = Client::builder(login, password);
+        let mut builder = Client::builder(login, password);
+        if let Some(url) = self.env.base_url() {
+            builder = builder.base_url(url);
+        }
         if !self.options.verbose {
             return builder;
         }
         let reporter = self.reporter();
         builder.on_event(move |event| reporter.log(event))
+    }
+
+    /// Runs a request, or anything else that waits on the network, to its end.
+    pub fn block_on<F: Future>(&self, future: F) -> Result<F::Output, Failure> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| Failure::unexpected(format!("cannot start the runtime: {error}")))?;
+        Ok(runtime.block_on(future))
     }
 }
 
@@ -222,6 +301,12 @@ impl Reporter {
         }
     }
 
+    /// Prints a warning: something the reader should know, that does not stop the command.
+    pub fn warn(&self, text: &str) {
+        let style = self.style(WARNING_STYLE);
+        self.line(&format!("{style}warning:{style:#} {text}"));
+    }
+
     /// Logs one step of a request: what is sent, then how and how fast it ended.
     pub fn log(&self, event: &Event<'_>) {
         let text = match *event {
@@ -250,8 +335,13 @@ impl Reporter {
 
     /// Writes one line. A stderr that cannot be written to has nowhere to say so.
     fn line(&self, text: &str) {
+        self.write(&format!("{text}\n"));
+    }
+
+    /// Writes text as it is, such as a question that waits on the same line for its answer.
+    fn write(&self, text: &str) {
         let mut stderr = self.stderr.lock().unwrap_or_else(PoisonError::into_inner);
-        let _ = writeln!(stderr, "{text}");
+        let _ = stderr.write_all(text.as_bytes());
         let _ = stderr.flush();
     }
 }

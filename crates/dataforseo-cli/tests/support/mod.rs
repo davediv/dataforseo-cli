@@ -1,0 +1,264 @@
+//! What the command tests share: `dfs` run in-process with a throwaway config directory,
+//! its captured output, and a mock DataForSEO server on 127.0.0.1.
+//!
+//! Nothing here reads the environment or the config file of whoever runs the tests, and
+//! nothing contacts DataForSEO or spends money.
+
+// Each test file uses its own part of this module.
+#![allow(dead_code)]
+
+use std::future::Future;
+use std::io::{self, Cursor, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use dataforseo_cli::env::Env;
+use dataforseo_cli::run;
+use dataforseo_cli::shell::Io;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use wiremock::matchers::any;
+use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+pub const LOGIN: &str = "test-login@example.com";
+pub const PASSWORD: &str = "s3cret-T3st-Pa55";
+/// `base64("test-login@example.com:s3cret-T3st-Pa55")`, computed outside Rust.
+pub const AUTH_TOKEN: &str = "dGVzdC1sb2dpbkBleGFtcGxlLmNvbTpzM2NyZXQtVDNzdC1QYTU1";
+
+/// A stream that keeps what is written to it.
+#[derive(Clone, Default)]
+pub struct Capture(Arc<Mutex<Vec<u8>>>);
+
+impl Capture {
+    pub fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).expect("the output is UTF-8")
+    }
+}
+
+impl Write for Capture {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// How to run `dfs`: its environment, stdin and terminals. Every run of one `Dfs` shares
+/// its config directory, which is removed when the `Dfs` is dropped.
+pub struct Dfs {
+    config: TempDir,
+    vars: Vec<(String, String)>,
+    base_url: Option<String>,
+    stdin: Vec<u8>,
+    terminal: bool,
+}
+
+impl Dfs {
+    /// A script's run: no terminal, no variables, an empty config directory.
+    pub fn new() -> Self {
+        Self {
+            config: TempDir::new().expect("a temporary directory"),
+            vars: Vec::new(),
+            base_url: None,
+            stdin: Vec::new(),
+            terminal: false,
+        }
+    }
+
+    /// A person's run: stdin, stdout and stderr are terminals, with colour off.
+    pub fn on_terminal(mut self) -> Self {
+        self.terminal = true;
+        self
+    }
+
+    /// Sets an environment variable.
+    pub fn var(mut self, name: &str, value: &str) -> Self {
+        self.vars.push((name.to_owned(), value.to_owned()));
+        self
+    }
+
+    /// Sets both credential variables.
+    pub fn signed_in_by_env(self) -> Self {
+        self.var("DATAFORSEO_LOGIN", LOGIN)
+            .var("DATAFORSEO_PASSWORD", PASSWORD)
+    }
+
+    /// Sends every request to this server.
+    pub fn server(mut self, server: &MockServer) -> Self {
+        self.base_url = Some(server.uri());
+        self
+    }
+
+    /// What stdin holds.
+    pub fn stdin(mut self, text: &str) -> Self {
+        self.stdin = text.as_bytes().to_vec();
+        self
+    }
+
+    pub fn config_dir(&self) -> &Path {
+        self.config.path()
+    }
+
+    pub fn config_path(&self) -> PathBuf {
+        self.config.path().join("config.toml")
+    }
+
+    /// Writes the config file as it is given, readable by its owner only, as `dfs` writes it.
+    pub fn write_config(&self, text: &str) {
+        std::fs::write(self.config_path(), text).expect("the config file is written");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let private = std::fs::Permissions::from_mode(0o600);
+            std::fs::set_permissions(self.config_path(), private).expect("the mode is set");
+        }
+    }
+
+    /// The config file as TOML.
+    pub fn config(&self) -> toml::Table {
+        let text = std::fs::read_to_string(self.config_path()).expect("the config file exists");
+        toml::from_str(&text).expect("the config file is TOML")
+    }
+
+    /// Runs `dfs` with these arguments.
+    pub fn run(&self, arguments: &[&str]) -> Ran {
+        let stdout = Capture::default();
+        let stderr = Capture::default();
+        let mut env = Env::new().with_config_dir(self.config.path());
+        for (name, value) in &self.vars {
+            env = env.with_var(name, value.as_str());
+        }
+        if let Some(url) = &self.base_url {
+            env = env.with_base_url(url.as_str());
+        }
+        let io = Io {
+            stdin: Box::new(Cursor::new(self.stdin.clone())),
+            stdout: Box::new(stdout.clone()),
+            stderr: Box::new(stderr.clone()),
+            stdin_is_terminal: self.terminal,
+            stdout_is_terminal: self.terminal,
+            stderr_is_terminal: self.terminal,
+            no_color: true,
+            env,
+        };
+        let code = run(std::iter::once("dfs").chain(arguments.iter().copied()), io);
+        Ran {
+            code,
+            stdout: stdout.text(),
+            stderr: stderr.text(),
+        }
+    }
+}
+
+/// What a run of `dfs` did.
+#[derive(Debug)]
+pub struct Ran {
+    pub code: u8,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl Ran {
+    /// stdout as one JSON document.
+    pub fn json(&self) -> Value {
+        serde_json::from_str(&self.stdout)
+            .unwrap_or_else(|error| panic!("stdout is not JSON ({error}): {:?}", self.stdout))
+    }
+
+    /// The structured error on stderr: exactly one line, holding one JSON object.
+    pub fn error(&self) -> Value {
+        assert_eq!(self.stderr.lines().count(), 1, "{:?}", self.stderr);
+        let error: Value = serde_json::from_str(&self.stderr).expect("stderr is JSON");
+        assert!(error.is_object(), "{}", self.stderr);
+        error
+    }
+}
+
+/// Runs a future to its end, outside any other runtime.
+pub fn block_on<F: Future>(future: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime")
+        .block_on(future)
+}
+
+/// A mock server that gives every request this answer. It serves from a thread of its own,
+/// so `dfs` can be run beside it without a runtime.
+pub fn server_with(answer: ResponseTemplate) -> MockServer {
+    block_on(async {
+        let server = MockServer::start().await;
+        Mock::given(any()).respond_with(answer).mount(&server).await;
+        server
+    })
+}
+
+/// Every request the server received.
+pub fn requests(server: &MockServer) -> Vec<Request> {
+    block_on(server.received_requests()).expect("the server records requests")
+}
+
+/// A successful response with one successful task holding `result`.
+pub fn envelope(result: Value) -> Value {
+    json!({
+        "version": "0.1.20250101",
+        "status_code": 20000,
+        "status_message": "Ok.",
+        "time": "0.1012 sec.",
+        "cost": 0,
+        "tasks_count": 1,
+        "tasks_error": 0,
+        "tasks": [{
+            "id": "12191545-1535-0216-0000-46b7d9f7e8f4",
+            "status_code": 20000,
+            "status_message": "Ok.",
+            "time": "0.0538 sec.",
+            "cost": 0,
+            "result_count": result.as_array().map_or(0, Vec::len),
+            "path": ["v3", "appendix", "user_data"],
+            "data": {"api": "appendix", "function": "user_data"},
+            "result": result,
+        }],
+    })
+}
+
+/// An answer with HTTP 200 and this JSON body.
+pub fn ok(body: Value) -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(body)
+}
+
+/// What the account endpoint answers to credentials it rejects.
+pub fn unauthorized() -> ResponseTemplate {
+    ResponseTemplate::new(401).set_body_json(json!({
+        "version": "0.1.20250101",
+        "status_code": 40100,
+        "status_message": "You are not authorized to access this resource.",
+        "time": "0 sec.",
+        "cost": 0,
+        "tasks_count": 0,
+        "tasks_error": 0,
+        "tasks": null,
+    }))
+}
+
+/// The result of `appendix/user_data` for the test account.
+pub fn user_data() -> Value {
+    json!([{
+        "login": LOGIN,
+        "timezone": "UTC",
+        "rates": {
+            "limits": {"day": {"total": 0}, "minute": {"total": 2000}},
+            "statistics": {"day": {"total": 12}, "minute": {"total": 1}},
+        },
+        "money": {
+            "total": 50.0,
+            "balance": 12.3456,
+            "limits": {"day": {"total": 0}, "minute": {"total": 0}},
+            "statistics": {"day": {"total": 0.42}, "minute": {"total": 0}},
+        },
+        "price": {},
+    }])
+}

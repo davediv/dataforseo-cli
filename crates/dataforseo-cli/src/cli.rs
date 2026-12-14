@@ -1,6 +1,10 @@
-//! The command line's grammar: the flags every command accepts.
+//! The command line's grammar: the commands, and the flags every command accepts.
+//!
+//! Each command's own flags are defined beside what it does, in [`crate::commands`].
 
-use clap::{Args, Parser, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+
+use crate::commands::auth::AuthCommand;
 
 /// The whole DataForSEO v3 API on the command line, for AI agents and scripts.
 #[derive(Debug, Parser)]
@@ -8,6 +12,17 @@ use clap::{Args, Parser, ValueEnum};
 pub struct Cli {
     #[command(flatten)]
     pub global: GlobalOptions,
+
+    #[command(subcommand)]
+    pub command: Option<Command>,
+}
+
+/// The commands of `dfs`.
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Sign in, show who is signed in, and sign out
+    #[command(subcommand)]
+    Auth(AuthCommand),
 }
 
 /// The flags every command accepts, before or after the command's name.

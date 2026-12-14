@@ -18,9 +18,16 @@ anstream.workspace = true
 anstyle.workspace = true
 clap.workspace = true
 dataforseo-client.workspace = true
+dirs.workspace = true
+rpassword.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+# One request at a time: the current-thread runtime is all a command needs.
+tokio = { workspace = true, features = ["rt"] }
+toml.workspace = true
 
 [dev-dependencies]
+tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
 wiremock.workspace = true
 
