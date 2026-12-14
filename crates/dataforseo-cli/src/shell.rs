@@ -16,7 +16,7 @@ use anstyle::{AnsiColor, Style};
 use clap::builder::StyledStr;
 use dataforseo_client::{Client, ClientBuilder, Event, Host};
 
-use crate::cli::GlobalOptions;
+use crate::cli::{Format, GlobalOptions};
 use crate::env::Env;
 use crate::failure::Failure;
 
@@ -184,6 +184,17 @@ impl Shell {
     /// Whether output on stdout may use colour.
     pub fn stdout_is_coloured(&self) -> bool {
         self.stdout_coloured
+    }
+
+    /// The format `--format` names, if it was given.
+    pub fn format(&self) -> Option<Format> {
+        self.options.format
+    }
+
+    /// Whether to print for a person rather than in a format: stdout is a terminal and
+    /// no `--format` was given.
+    pub fn readable(&self) -> bool {
+        self.stdout_is_terminal && self.options.format.is_none()
     }
 
     /// Whether a command may ask the user something: only when a person is at both ends.

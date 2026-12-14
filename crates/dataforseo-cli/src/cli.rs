@@ -48,7 +48,8 @@ pub struct GlobalOptions {
     #[arg(long, global = true, value_name = "NAME")]
     pub profile: Option<String>,
 
-    /// Print results in this format
+    /// Print results in this format. JSON, the default, is indented on a terminal and
+    /// compact when piped; ndjson, csv and table print one line per row
     #[arg(long, global = true, value_enum, value_name = "FORMAT")]
     pub format: Option<Format>,
 

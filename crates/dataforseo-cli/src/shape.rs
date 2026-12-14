@@ -1,6 +1,7 @@
 //! Cutting output down before it is printed: `--fields` keeps chosen columns of each row,
 //! and `--jq` runs a jq filter over the output inside the binary, so no `jq` needs to be
-//! installed. Fields are applied first and the filter second.
+//! installed. Fields are applied first and the filter second, and the format of
+//! `--format` last.
 //!
 //! The filter is jaq, a jq interpreter written in Rust. Its values are converted to JSON
 //! the way jq prints them: NaN becomes `null`, an infinity the largest finite number, and
@@ -12,6 +13,7 @@ use jaq_core::{Compiler, Ctx, Vars, compile, data};
 use jaq_json::{Num, Val};
 use serde_json::{Map, Number, Value};
 
+use crate::cli::Format;
 use crate::failure::Failure;
 use crate::output;
 use crate::shell::Shell;
@@ -64,19 +66,43 @@ impl Shape {
         }
     }
 
-    /// Prints what [`Shape::apply`] gives, one JSON value after another.
+    /// Prints `value` cut down, in the format `--format` names.
+    ///
+    /// JSON prints what [`Shape::apply`] gives, one value after another. The row formats
+    /// print rows: the selected fields, in the order given; the [`output::rows`] of each
+    /// output of the filter; or the rows of the value itself.
     pub fn print(&self, shell: &mut Shell, value: Value) -> Result<(), Failure> {
-        for value in self.apply(value)? {
-            output::json(shell, &value)?;
+        let format = match shell.format() {
+            None | Some(Format::Json) => {
+                for value in self.apply(value)? {
+                    output::json(shell, &value)?;
+                }
+                return Ok(());
+            }
+            Some(format) => format,
+        };
+        match &self.jq {
+            Some(_) => {
+                let rows = self
+                    .apply(value)?
+                    .into_iter()
+                    .flat_map(output::rows)
+                    .collect();
+                output::print_rows(shell, format, rows, None)
+            }
+            None if !self.fields.is_empty() => {
+                let rows = select(value, &self.fields);
+                output::print_rows(shell, format, rows, Some(&self.fields))
+            }
+            None => output::print_rows(shell, format, output::rows(value), None),
         }
-        Ok(())
     }
 }
 
 /// The rows of `value` with only `fields` kept, each under its dotted path, in the order
 /// given.
 fn select(value: Value, fields: &[String]) -> Vec<Value> {
-    rows(value)
+    output::rows(value)
         .iter()
         .map(|row| {
             let kept: Map<String, Value> = fields
@@ -91,30 +117,6 @@ fn select(value: Value, fields: &[String]) -> Vec<Value> {
             Value::Object(kept)
         })
         .collect()
-}
-
-/// The rows of a result: the items of each result that has an `items` list, and each
-/// result without one. A result whose `items` is null has no rows.
-fn rows(value: Value) -> Vec<Value> {
-    let results = match value {
-        Value::Array(results) => results,
-        other => vec![other],
-    };
-    let mut rows = Vec::new();
-    for result in results {
-        match result.get("items") {
-            Some(Value::Array(_)) => {
-                if let Value::Object(mut result) = result
-                    && let Some(Value::Array(items)) = result.remove("items")
-                {
-                    rows.extend(items);
-                }
-            }
-            Some(Value::Null) => {}
-            _ => rows.push(result),
-        }
-    }
-    rows
 }
 
 /// The value at a dotted path: object keys, and array indices as numbers.

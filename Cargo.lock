@@ -248,6 +248,7 @@ dependencies = [
  "jaq-json",
  "jaq-std",
  "rpassword",
+ "rustix",
  "serde",
  "serde_json",
  "strsim",

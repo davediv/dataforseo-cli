@@ -54,6 +54,7 @@ pub struct Dfs {
     base_url: Option<String>,
     stdin: Vec<u8>,
     terminal: bool,
+    coloured: bool,
 }
 
 impl Dfs {
@@ -65,12 +66,20 @@ impl Dfs {
             base_url: None,
             stdin: Vec::new(),
             terminal: false,
+            coloured: false,
         }
     }
 
     /// A person's run: stdin, stdout and stderr are terminals, with colour off.
     pub fn on_terminal(mut self) -> Self {
         self.terminal = true;
+        self
+    }
+
+    /// A person's run on terminals that show colour: `NO_COLOR` is not set.
+    pub fn on_colour_terminal(mut self) -> Self {
+        self.terminal = true;
+        self.coloured = true;
         self
     }
 
@@ -141,7 +150,7 @@ impl Dfs {
             stdin_is_terminal: self.terminal,
             stdout_is_terminal: self.terminal,
             stderr_is_terminal: self.terminal,
-            no_color: true,
+            no_color: !self.coloured,
             env,
         };
         let code = run(std::iter::once("dfs").chain(arguments.iter().copied()), io);

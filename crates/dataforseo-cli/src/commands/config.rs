@@ -276,9 +276,9 @@ fn list(shell: &mut Shell, config: &Config, profile: &str) -> Result<(), Failure
             row
         })
         .collect();
-    if !shell.stdout_is_terminal() {
+    if !shell.readable() {
         let rows = rows.into_iter().map(Value::Object).collect();
-        return output::json(shell, &Value::Array(rows));
+        return output::data(shell, Value::Array(rows));
     }
 
     let cells: Vec<[String; 3]> = rows

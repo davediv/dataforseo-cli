@@ -31,10 +31,10 @@ pub fn execute(args: DescribeArgs, shell: &mut Shell) -> Result<(), Failure> {
     let endpoint = catalogue
         .get(&args.path)
         .ok_or_else(|| unknown_path(catalogue, &args.path))?;
-    if shell.stdout_is_terminal() {
+    if shell.readable() {
         shell.write_data(&readable(endpoint))
     } else {
-        output::json(shell, &Value::Object(described(endpoint)))
+        output::data(shell, Value::Object(described(endpoint)))
     }
 }
 

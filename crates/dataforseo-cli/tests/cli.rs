@@ -72,6 +72,16 @@ const INVOCATIONS: &[(&[&str], i32)] = &[
         &[
             "api",
             "serp/google/organic/live/advanced",
+            "--format",
+            "xml",
+        ],
+        2,
+    ),
+    (&["--format", "csv", "search", "serp"], 0),
+    (
+        &[
+            "api",
+            "serp/google/organic/live/advanced",
             "--dry-run",
             "--fields",
             "method",
@@ -274,4 +284,99 @@ fn the_jq_filter_needs_no_jq_on_the_path() {
 
     check(&args, 0, &output);
     assert_eq!(text(&output.stdout), "[\"POST\",1]\n");
+}
+
+/// Runs `dfs` with its stdout on a pseudo-terminal, as a person runs it, and returns what
+/// it wrote there, with the terminal's `\r\n` line ends turned back into `\n`.
+#[cfg(unix)]
+fn on_a_terminal(args: &[&str], no_color: bool) -> String {
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+    use std::io::{ErrorKind, Read};
+    use std::sync::mpsc;
+
+    let controller = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).expect("a pseudo-terminal");
+    grantpt(&controller).expect("access to the terminal");
+    unlockpt(&controller).expect("the terminal unlocked");
+    let name = ptsname(&controller, Vec::new()).expect("the terminal's name");
+    let terminal = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(name.to_str().expect("a UTF-8 name"))
+        .expect("the terminal opens");
+
+    let mut command = command(args);
+    if no_color {
+        command.env("NO_COLOR", "1");
+    }
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(terminal)
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("dfs runs");
+    // The command holds the terminal open: without it, reading ends once dfs has exited.
+    drop(command);
+
+    let (sender, receiver) = mpsc::channel();
+    let mut controller = std::fs::File::from(controller);
+    std::thread::spawn(move || {
+        let mut shown = Vec::new();
+        let mut buffer = [0; 4096];
+        loop {
+            match controller.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => shown.extend_from_slice(&buffer[..read]),
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                // Linux answers EIO once the other end is closed.
+                Err(_) => break,
+            }
+        }
+        let _ = sender.send(shown);
+    });
+    assert!(child.wait().expect("dfs exits").success(), "dfs {args:?}");
+    let shown = receiver
+        .recv_timeout(PATIENCE)
+        .expect("the terminal closes");
+    text(&shown).replace("\r\n", "\n")
+}
+
+#[cfg(unix)]
+#[test]
+fn json_is_indented_on_a_terminal_and_compact_when_piped() {
+    let args = [
+        "api",
+        "serp/google/organic/live/advanced",
+        "keyword=x",
+        "--dry-run",
+    ];
+
+    let shown = on_a_terminal(&args, false);
+    let piped = text(&dfs(&args).stdout);
+
+    assert!(
+        shown.starts_with("{\n  \"method\": \"POST\",\n"),
+        "{shown:?}"
+    );
+    assert!(piped.starts_with("{\"method\":\"POST\","), "{piped:?}");
+    assert_eq!(piped.lines().count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_table_header_is_bold_on_a_terminal_unless_no_color_is_set() {
+    let args = [
+        "api",
+        "serp/google/organic/live/advanced",
+        "keyword=x",
+        "--dry-run",
+        "--format",
+        "table",
+    ];
+
+    let coloured = on_a_terminal(&args, false);
+    let plain = on_a_terminal(&args, true);
+
+    assert!(coloured.starts_with("\u{1b}[1mmethod  "), "{coloured:?}");
+    assert!(plain.starts_with("method  "), "{plain:?}");
+    assert!(!plain.contains('\u{1b}'), "{plain:?}");
 }

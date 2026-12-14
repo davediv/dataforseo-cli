@@ -35,12 +35,12 @@ pub fn execute(args: SearchArgs, shell: &mut Shell) -> Result<(), Failure> {
     let phrase = args.phrase.join(" ");
     let limit = usize::try_from(args.limit).unwrap_or(usize::MAX);
     let found = search(Catalogue::embedded(), &phrase, limit);
-    if !shell.stdout_is_terminal() {
+    if !shell.readable() {
         let rows = found
             .iter()
             .map(|endpoint| Value::Object(row(endpoint)))
             .collect();
-        return output::json(shell, &Value::Array(rows));
+        return output::data(shell, Value::Array(rows));
     }
     if found.is_empty() {
         shell.note(&format!("No endpoint matches \"{phrase}\"."));
