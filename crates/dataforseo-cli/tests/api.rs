@@ -12,6 +12,8 @@ use wiremock::{MockServer, ResponseTemplate};
 
 const LIVE: &str = "serp/google/organic/live/advanced";
 const LIVE_PATH: &str = "/v3/serp/google/organic/live/advanced";
+/// The path a Live call requests by default: its trimmed response.
+const LIVE_AI: &str = "/v3/serp/google/organic/live/advanced.ai";
 
 /// A SERP result with two items.
 fn serp_result() -> Value {
@@ -102,7 +104,7 @@ fn a_post_body_is_one_task_with_values_of_the_catalogues_types() {
     let (method, path, query, body) = sent(&server);
     assert_eq!(
         (method.as_str(), path.as_str(), query),
-        ("POST", LIVE_PATH, None)
+        ("POST", LIVE_AI, None)
     );
     assert_eq!(
         body,
@@ -134,7 +136,10 @@ fn a_concrete_path_is_sent_to_that_path() {
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     let (method, path, _, body) = sent(&server);
     assert_eq!(method, "GET");
-    assert_eq!(path, "/v3/serp/google/organic/task_get/advanced/0123-abcd");
+    assert_eq!(
+        path,
+        "/v3/serp/google/organic/task_get/advanced/0123-abcd.ai"
+    );
     assert_eq!(body, None);
 }
 
@@ -151,7 +156,10 @@ fn a_path_parameter_fills_its_segment_and_a_query_parameter_goes_in_the_query() 
 
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     let (_, path, query, _) = sent(&server);
-    assert_eq!(path, "/v3/serp/google/organic/task_get/advanced/0123-abcd");
+    assert_eq!(
+        path,
+        "/v3/serp/google/organic/task_get/advanced/0123-abcd.ai"
+    );
     assert_eq!(query.as_deref(), Some("resolve_goto_urls=true"));
 }
 
@@ -575,8 +583,8 @@ fn dry_run_prints_the_request_without_credentials_and_sends_nothing() {
         ran.json(),
         json!({
             "method": "POST",
-            "path": LIVE_PATH,
-            "url": format!("{}{LIVE_PATH}", server.uri()),
+            "path": LIVE_AI,
+            "url": format!("{}{LIVE_AI}", server.uri()),
             "body": [{"keyword": "test", "location_code": 2840}],
         })
     );
@@ -605,5 +613,157 @@ fn dry_run_still_checks_the_parameters() {
     let ran = Dfs::new().run(&["api", LIVE, "location_code=abc", "--dry-run"]);
 
     assert_eq!(ran.code, 2);
+    assert_eq!(ran.stdout, "");
+}
+
+// -------------------------------------------------------- trimmed response
+
+/// The path `dfs api <path> --dry-run` would request, with these extra arguments.
+fn requested_path(path: &str, extra: &[&str]) -> String {
+    let mut arguments = vec!["api", path, "--dry-run"];
+    arguments.extend_from_slice(extra);
+    let ran = Dfs::new().run(&arguments);
+    assert_eq!(ran.code, 0, "{arguments:?}: {}", ran.stderr);
+    ran.json()["path"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn live_and_task_result_calls_request_the_trimmed_response() {
+    assert_eq!(requested_path(LIVE, &[]), LIVE_AI);
+    assert_eq!(
+        requested_path(
+            "dataforseo_labs/google/ranked_keywords/live",
+            &["target=example.com"]
+        ),
+        "/v3/dataforseo_labs/google/ranked_keywords/live.ai"
+    );
+    assert_eq!(
+        requested_path("serp/google/organic/task_get/advanced/0123-abcd", &[]),
+        "/v3/serp/google/organic/task_get/advanced/0123-abcd.ai"
+    );
+}
+
+#[test]
+fn full_requests_the_plain_path() {
+    assert_eq!(requested_path(LIVE, &["--full"]), LIVE_PATH);
+    assert_eq!(
+        requested_path(
+            "serp/google/organic/task_get/advanced/0123-abcd",
+            &["--full"]
+        ),
+        "/v3/serp/google/organic/task_get/advanced/0123-abcd"
+    );
+}
+
+#[test]
+fn other_kinds_and_the_appendix_never_get_the_suffix() {
+    for path in [
+        "serp/google/organic/task_post",
+        "serp/google/organic/tasks_ready",
+        "serp/google/locations",
+        "appendix/user_data",
+        UNKNOWN,
+    ] {
+        assert_eq!(requested_path(path, &[]), format!("/v3/{path}"), "{path}");
+    }
+}
+
+#[test]
+fn the_help_of_full_says_limit_and_depth_default_to_10() {
+    let ran = Dfs::new().run(&["api", "--help"]);
+    let help = ran.stdout.split_whitespace().collect::<Vec<_>>().join(" ");
+
+    assert_eq!(ran.code, 0);
+    assert!(
+        help.contains("limit and depth default to 10"),
+        "{}",
+        ran.stdout
+    );
+}
+
+/// A trimmed response: one task's status and items, without an envelope or a cost.
+fn trimmed_answer() -> Value {
+    json!({
+        "id": "12191545-1535-0216-0000-46b7d9f7e8f4",
+        "status_code": 20000,
+        "status_message": "Ok.",
+        "items": [
+            {"type": "organic", "rank_absolute": 1, "url": "https://www.rust-lang.org/"},
+            {"type": "organic", "rank_absolute": 2, "url": "https://rust-cli.github.io/book/"},
+        ],
+    })
+}
+
+#[test]
+fn a_trimmed_response_prints_its_result_without_the_service_fields() {
+    let server = server_with(ok(trimmed_answer()));
+
+    let ran = dfs(&server).run(&["api", LIVE, "keyword=rust cli"]);
+    let summary = ran.stderr.trim_end();
+
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(ran.json(), json!([{"items": trimmed_answer()["items"]}]));
+    assert!(
+        summary.starts_with("20000 Ok. · 1 task · 2 items · cost not in the trimmed response · "),
+        "{summary}"
+    );
+}
+
+#[test]
+fn raw_prints_a_trimmed_response_as_it_was_sent() {
+    let server = server_with(ok(trimmed_answer()));
+
+    let ran = dfs(&server).run(&["api", LIVE, "keyword=rust cli", "--raw"]);
+
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(ran.json(), trimmed_answer());
+}
+
+#[test]
+fn raw_with_full_prints_the_complete_envelope() {
+    let server = serp_server();
+
+    let ran = dfs(&server).run(&["api", LIVE, "keyword=rust cli", "--raw", "--full"]);
+
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(ran.json()["tasks"][0]["result"], serp_result());
+    let (_, path, _, _) = sent(&server);
+    assert_eq!(path, LIVE_PATH);
+}
+
+#[test]
+fn a_trimmed_response_with_no_search_results_prints_an_empty_result_and_exits_0() {
+    let answer = json!({
+        "id": "12191545-1535-0216-0000-46b7d9f7e8f4",
+        "status_code": 40102,
+        "status_message": "No Search Results.",
+    });
+    let server = server_with(ok(answer));
+
+    let ran = dfs(&server).run(&["api", LIVE, "keyword=zzzqqq"]);
+
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(ran.stdout, "[]\n");
+    assert!(
+        ran.stderr
+            .starts_with("40102 No Search Results. · 1 task · 0 items"),
+        "{}",
+        ran.stderr
+    );
+}
+
+#[test]
+fn a_trimmed_response_that_failed_exits_4() {
+    let answer = json!({
+        "id": "12191545-1535-0216-0000-46b7d9f7e8f4",
+        "status_code": 40501,
+        "status_message": "Invalid Field: 'keyword'.",
+    });
+    let server = server_with(ok(answer));
+
+    let ran = dfs(&server).run(&["api", LIVE, "keyword=x"]);
+
+    assert_eq!(ran.code, 4);
+    assert_eq!(ran.error()["api_code"], 40501);
     assert_eq!(ran.stdout, "");
 }

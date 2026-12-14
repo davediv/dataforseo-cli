@@ -18,3 +18,33 @@ pub const NOTE: &str = "Generic calls request the trimmed response (the path wit
 pub fn applies(endpoint: &Endpoint) -> bool {
     matches!(endpoint.kind(), Kind::Live | Kind::TaskResult) && endpoint.family() != "appendix"
 }
+
+/// The path that requests the trimmed response: `.ai` appended to the path, before its
+/// query string if it has one. A task id at the end of the path comes before `.ai`.
+pub fn suffixed(path: &str) -> String {
+    match path.split_once('?') {
+        Some((path, query)) => format!("{path}.ai?{query}"),
+        None => format!("{path}.ai"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_suffix_goes_at_the_end_of_the_path_before_the_query() {
+        assert_eq!(
+            suffixed("serp/google/organic/live/advanced"),
+            "serp/google/organic/live/advanced.ai"
+        );
+        assert_eq!(
+            suffixed("serp/google/organic/task_get/advanced/0123"),
+            "serp/google/organic/task_get/advanced/0123.ai"
+        );
+        assert_eq!(
+            suffixed("a/task_get/b/0123?x=1"),
+            "a/task_get/b/0123.ai?x=1"
+        );
+    }
+}

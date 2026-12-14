@@ -5,24 +5,29 @@
 //! does not know is sent as given, with a warning. `--dry-run` prints the request instead
 //! of sending it.
 //!
+//! Live and task-result calls request DataForSEO's trimmed response (see
+//! [`crate::trimmed`]) unless `--full` is given. The trimmed response has no envelope: one
+//! task's `id`, `status_code` and `status_message` beside its result, and no cost.
+//!
 //! stdout carries the unwrapped result alone: the `result` of every task, in one JSON
 //! array. stderr carries one summary line with the status, the number of tasks and items,
-//! the actual cost and the time taken. `--raw` prints the whole response instead, envelope
-//! and all.
+//! the actual cost when the response reports it, and the time taken. `--raw` prints the
+//! whole response instead, as the API sent it.
 
+use std::fmt;
 use std::fs;
 use std::time::{Duration, Instant};
 
 use clap::{Args, ValueEnum};
 use dataforseo_client::catalogue::{Catalogue, Endpoint};
 use dataforseo_client::{Method, Response, Task, normalise_path};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::exit::FailureKind;
 use crate::failure::Failure;
 use crate::request::Request;
 use crate::shell::Shell;
-use crate::{credentials, output, request, suggest};
+use crate::{credentials, output, request, suggest, trimmed};
 
 /// The task status that means "no search results": a success with zero rows.
 const NO_RESULTS: u32 = 40102;
@@ -49,9 +54,17 @@ pub struct ApiArgs {
     #[arg(long, value_name = "JSON")]
     pub data: Option<String>,
 
-    /// Print the entire API response, envelope included, instead of the result alone
+    /// Print the entire API response as it was sent, envelope included, instead of the
+    /// result alone
     #[arg(long)]
     pub raw: bool,
+
+    /// Request the complete response. Without --full, Live and task-result calls request
+    /// the trimmed response (the path with .ai appended): empty fields removed, numbers
+    /// rounded, no cost reported, and limit and depth default to 10 unless the request sets
+    /// them
+    #[arg(long)]
+    pub full: bool,
 
     /// Send the request with this method instead of the catalogue's. A path the catalogue
     /// does not know is sent as POST when it has parameters or a body, and as GET otherwise
@@ -92,7 +105,10 @@ pub fn execute(args: ApiArgs, shell: &mut Shell) -> Result<(), Failure> {
         None => None,
     };
     let method = args.method.map(Method::from);
-    let request = request::build(endpoint, &args.path, &args.parameters, body, method)?;
+    let mut request = request::build(endpoint, &args.path, &args.parameters, body, method)?;
+    if !args.full && endpoint.is_some_and(trimmed::applies) {
+        request.path = trimmed::suffixed(&request.path);
+    }
     if args.dry_run {
         return dry_run(shell, &request);
     }
@@ -100,8 +116,22 @@ pub fn execute(args: ApiArgs, shell: &mut Shell) -> Result<(), Failure> {
     let client = credentials::client(shell)?;
     let started = Instant::now();
     let sent = client.request(request.method, &request.path, request.body.as_ref());
-    let response = shell.block_on(sent)??;
+    let answer = shell.block_on(sent)?;
     let elapsed = started.elapsed();
+    let response = match answer {
+        Ok(response) if is_trimmed(&response) => {
+            return print_trimmed(shell, args.raw, response.into_raw(), elapsed);
+        }
+        Ok(response) => response,
+        // The trimmed response carries its task's status at the top, so "no search results"
+        // arrives as a failed response instead of a failed task. The client keeps no body
+        // for a failed response: its status is all `--raw` can print.
+        Err(error) if error.api_code() == Some(NO_RESULTS) => {
+            let status = json!({"status_code": NO_RESULTS, "status_message": error.message()});
+            return print_trimmed(shell, args.raw, status, elapsed);
+        }
+        Err(error) => return Err(error.into()),
+    };
 
     let failed: Vec<&Task> = response
         .tasks()
@@ -114,7 +144,16 @@ pub fn execute(args: ApiArgs, shell: &mut Shell) -> Result<(), Failure> {
     } else if !all_failed {
         output::json(shell, &unwrapped(&response))?;
     }
-    shell.note(&summary(&response, failed.len(), elapsed));
+    let summary = Summary {
+        status_code: response.status_code(),
+        status_message: response.status_message(),
+        tasks: response.tasks().len(),
+        failed: failed.len(),
+        items: response.tasks().iter().map(items_in).sum(),
+        cost: Some(response.total_cost()),
+        elapsed,
+    };
+    shell.note(&summary.to_string());
 
     let Some(first) = failed.first().and_then(|task| task.error()) else {
         return Ok(());
@@ -178,13 +217,63 @@ fn read_body(shell: &mut Shell, data: &str) -> Result<Value, Failure> {
         .map_err(|error| Failure::usage(format!("the request body is not valid JSON: {error}")))
 }
 
+/// Whether the response has the trimmed shape: no envelope, so no `tasks` list.
+fn is_trimmed(response: &Response) -> bool {
+    response.tasks().is_empty() && response.to_raw().get("tasks").is_none()
+}
+
+/// Prints a trimmed response, which is one task: its result is the response without the
+/// service fields `id`, `status_code` and `status_message`.
+fn print_trimmed(
+    shell: &mut Shell,
+    raw: bool,
+    response: Value,
+    elapsed: Duration,
+) -> Result<(), Failure> {
+    if raw {
+        output::json(shell, &response)?;
+    }
+    let mut result = match response {
+        Value::Object(fields) => fields,
+        _ => Map::new(),
+    };
+    let status_code = result.remove("status_code");
+    let status_message = result.remove("status_message");
+    result.remove("id");
+    let results = if result.is_empty() {
+        Vec::new()
+    } else {
+        vec![Value::Object(result)]
+    };
+    let summary = Summary {
+        status_code: status_code
+            .and_then(|code| code.as_u64())
+            .and_then(|code| u32::try_from(code).ok())
+            .unwrap_or_default(),
+        status_message: status_message
+            .as_ref()
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+        tasks: 1,
+        failed: 0,
+        items: results.iter().map(items_of).sum(),
+        cost: None,
+        elapsed,
+    };
+    if !raw {
+        output::json(shell, &Value::Array(results))?;
+    }
+    shell.note(&summary.to_string());
+    Ok(())
+}
+
 /// Whether a task failed. "No search results" is a success with zero rows.
 fn failed(task: &Task) -> bool {
     !task.is_success() && task.status_code() != Some(NO_RESULTS)
 }
 
 /// The `result` of every task that did not fail, in one array.
-pub fn unwrapped(response: &Response) -> Value {
+fn unwrapped(response: &Response) -> Value {
     let mut results = Vec::new();
     for task in response.tasks().iter().filter(|task| !failed(task)) {
         match task.result() {
@@ -199,39 +288,56 @@ pub fn unwrapped(response: &Response) -> Value {
 /// The summary line: status, tasks, items, actual cost in USD and time taken.
 ///
 /// For example `20000 Ok. · 1 task · 100 items · 0.002 USD · 1.24 s`.
-fn summary(response: &Response, failed: usize, elapsed: Duration) -> String {
-    let tasks = response.tasks().len();
-    let mut tasks = counted(tasks, "task");
-    if failed > 0 {
-        tasks.push_str(&format!(", {failed} failed"));
-    }
-    let items = response.tasks().iter().map(items_in).sum();
-    format!(
-        "{} {} · {tasks} · {} · {} USD · {:.2} s",
-        response.status_code(),
-        response.status_message(),
-        counted(items, "item"),
-        cost(response.total_cost()),
-        elapsed.as_secs_f64()
-    )
+struct Summary<'a> {
+    status_code: u32,
+    status_message: &'a str,
+    tasks: usize,
+    failed: usize,
+    items: usize,
+    /// The actual cost in USD; `None` for a trimmed response, which reports none.
+    cost: Option<f64>,
+    elapsed: Duration,
 }
 
-/// How many items a task returned: the items of each result that lists them, and one for
-/// each result that does not.
+impl fmt::Display for Summary<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} {} · {}",
+            self.status_code,
+            self.status_message,
+            counted(self.tasks, "task")
+        )?;
+        if self.failed > 0 {
+            write!(f, ", {} failed", self.failed)?;
+        }
+        write!(f, " · {} · ", counted(self.items, "item"))?;
+        match self.cost {
+            Some(usd) => write!(f, "{} USD", cost(usd))?,
+            None => f.write_str("cost not in the trimmed response")?,
+        }
+        write!(f, " · {:.2} s", self.elapsed.as_secs_f64())
+    }
+}
+
+/// How many items a task returned. See [`items_of`].
 fn items_in(task: &Task) -> usize {
-    let Value::Array(results) = task.result() else {
-        return 0;
-    };
-    results
-        .iter()
-        .map(|result| match (&result["items"], &result["items_count"]) {
-            (Value::Array(items), _) => items.len(),
-            (_, count) => count
-                .as_u64()
-                .and_then(|count| usize::try_from(count).ok())
-                .unwrap_or(1),
-        })
-        .sum()
+    match task.result() {
+        Value::Array(results) => results.iter().map(items_of).sum(),
+        _ => 0,
+    }
+}
+
+/// How many items one result holds: the length of its `items`, else its `items_count`,
+/// else one for the result itself.
+fn items_of(result: &Value) -> usize {
+    match (&result["items"], &result["items_count"]) {
+        (Value::Array(items), _) => items.len(),
+        (_, count) => count
+            .as_u64()
+            .and_then(|count| usize::try_from(count).ok())
+            .unwrap_or(1),
+    }
 }
 
 fn counted(count: usize, noun: &str) -> String {
