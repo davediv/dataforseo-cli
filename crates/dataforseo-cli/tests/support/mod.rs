@@ -19,8 +19,8 @@ use dataforseo_cli::run;
 use dataforseo_cli::shell::Io;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use wiremock::matchers::any;
-use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+use wiremock::matchers::{any, method, path};
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 /// The Live SERP endpoint most tests call, and the path it is requested at.
 pub const LIVE: &str = "serp/google/organic/live/advanced";
@@ -401,4 +401,149 @@ pub fn user_data() -> Value {
         },
         "price": {},
     }])
+}
+
+/// The requests `server` received with this method, such as `GET`.
+pub fn requests_by(server: &MockServer, verb: &str) -> Vec<Request> {
+    requests(server)
+        .into_iter()
+        .filter(|request| request.method.as_str() == verb)
+        .collect()
+}
+
+// ------------------------------------------------------------ queued tasks
+
+pub const TASK_POST: &str = "serp/google/organic/task_post";
+pub const TASK_POST_PATH: &str = "/v3/serp/google/organic/task_post";
+pub const TASK_ID: &str = "12191545-1535-0216-0000-46b7d9f7e8f4";
+/// Where the trimmed advanced result of the task is requested.
+pub const RESULT_AI: &str =
+    "/v3/serp/google/organic/task_get/advanced/12191545-1535-0216-0000-46b7d9f7e8f4.ai";
+/// Where its complete advanced result is requested.
+pub const RESULT_FULL: &str =
+    "/v3/serp/google/organic/task_get/advanced/12191545-1535-0216-0000-46b7d9f7e8f4";
+
+/// The arguments of a call that posts one task and waits for it.
+pub const WAIT: [&str; 6] = [
+    "api",
+    TASK_POST,
+    "keyword=rust cli",
+    "location_code=2840",
+    "language_code=en",
+    "--wait",
+];
+
+/// Answers a task post as the API does: one created task per task of the body, the first
+/// with [`TASK_ID`], each echoing what was posted in its `data`.
+pub struct Posted;
+
+impl Respond for Posted {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let body: Value = serde_json::from_slice(&request.body).expect("the body is JSON");
+        let tasks: Vec<Value> = body
+            .as_array()
+            .expect("the body is a list")
+            .iter()
+            .enumerate()
+            .map(|(n, task)| {
+                let id = if n == 0 {
+                    TASK_ID.to_owned()
+                } else {
+                    format!("12191545-1535-0216-0000-46b7d9f7e8f{n}")
+                };
+                json!({
+                    "id": id,
+                    "status_code": 20100,
+                    "status_message": "Task Created.",
+                    "time": "0.01 sec.",
+                    "cost": 0.0006,
+                    "result_count": 0,
+                    "path": ["v3", "serp", "google", "organic", "task_post"],
+                    "data": task,
+                    "result": null,
+                })
+            })
+            .collect();
+        ok(json!({
+            "version": "0.1.20250101",
+            "status_code": 20000,
+            "status_message": "Ok.",
+            "time": "0.02 sec.",
+            "cost": 0.0006 * tasks.len() as f64,
+            "tasks_count": tasks.len(),
+            "tasks_error": 0,
+            "tasks": tasks,
+        }))
+    }
+}
+
+/// The trimmed answer for a task that is not ready yet.
+pub fn queued(code: u32) -> ResponseTemplate {
+    ok(json!({"id": TASK_ID, "status_code": code, "status_message": "Task In Queue."}))
+}
+
+/// The trimmed result of the task: its service fields beside the fields of its result.
+pub fn ready() -> ResponseTemplate {
+    ok(json!({
+        "id": TASK_ID,
+        "status_code": 20000,
+        "status_message": "Ok.",
+        "keyword": "rust cli",
+        "items_count": 2,
+        "items": [
+            {"type": "organic", "rank_absolute": 1, "url": "https://www.rust-lang.org/"},
+            {"type": "organic", "rank_absolute": 2, "url": "https://rust-cli.github.io/book/"},
+        ],
+    }))
+}
+
+/// What `dfs` prints for [`ready`].
+pub fn printed_result() -> Value {
+    json!([{
+        "keyword": "rust cli",
+        "items_count": 2,
+        "items": [
+            {"type": "organic", "rank_absolute": 1, "url": "https://www.rust-lang.org/"},
+            {"type": "organic", "rank_absolute": 2, "url": "https://rust-cli.github.io/book/"},
+        ],
+    }])
+}
+
+/// A server that takes task posts, answers `pending` for the first `polls` requests to
+/// `result`, and `answer` after them.
+pub fn task_server(
+    result: &str,
+    polls: u64,
+    pending: impl Respond + 'static,
+    answer: impl Respond + 'static,
+) -> MockServer {
+    block_on(async {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(TASK_POST_PATH))
+            .respond_with(Posted)
+            .mount(&server)
+            .await;
+        if polls > 0 {
+            Mock::given(method("GET"))
+                .and(path(result))
+                .respond_with(pending)
+                .up_to_n_times(polls)
+                .with_priority(1)
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path(result))
+            .respond_with(answer)
+            .with_priority(2)
+            .mount(&server)
+            .await;
+        server
+    })
+}
+
+/// A server whose task is ready after two polls that find it queued.
+pub fn ready_after_two_polls() -> MockServer {
+    task_server(RESULT_AI, 2, queued(40602), ready())
 }

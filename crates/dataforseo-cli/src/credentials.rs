@@ -5,7 +5,7 @@
 
 use std::fmt;
 
-use dataforseo_client::Client;
+use dataforseo_client::{Client, Host};
 
 use crate::config::ConfigFile;
 use crate::env::{Env, LOGIN_VAR, PASSWORD_VAR};
@@ -101,8 +101,21 @@ fn missing(profile: &str) -> Failure {
 
 /// A client for the API with the credentials of this run.
 pub fn client(shell: &Shell) -> Result<Client, Failure> {
+    client_for(shell, shell.options().sandbox)
+}
+
+/// A client for the API with the credentials of this run, for the sandbox when `sandbox`
+/// says so and the production host otherwise, whatever `--sandbox` says: a run collects
+/// its results where it posted its tasks.
+pub fn client_for(shell: &Shell, sandbox: bool) -> Result<Client, Failure> {
     let credentials = resolve(shell)?;
+    let host = if sandbox {
+        Host::Sandbox
+    } else {
+        Host::Production
+    };
     Ok(shell
         .client(credentials.login, credentials.password)
+        .host(host)
         .build()?)
 }

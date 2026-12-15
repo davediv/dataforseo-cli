@@ -8,6 +8,7 @@ use crate::commands::api::ApiArgs;
 use crate::commands::auth::AuthCommand;
 use crate::commands::config::ConfigCommand;
 use crate::commands::describe::DescribeArgs;
+use crate::commands::runs::RunsCommand;
 use crate::commands::search::SearchArgs;
 
 /// The whole DataForSEO v3 API on the command line, for AI agents and scripts.
@@ -37,6 +38,10 @@ pub enum Command {
     Config(ConfigCommand),
     /// Show one endpoint's method, family, kind and parameters, offline
     Describe(DescribeArgs),
+    /// List, show, resume and prune runs of queued tasks: resume collects a run's results
+    /// again without posting or paying
+    #[command(subcommand)]
+    Runs(RunsCommand),
     /// Find endpoints by what they do, offline
     Search(SearchArgs),
 }

@@ -9,160 +9,19 @@ use std::time::{Duration, Instant};
 
 use dataforseo_cli::ledger::{RunStatus, TaskStatus};
 use serde_json::{Value, json};
-use support::{Dfs, block_on, ok, requests};
-use wiremock::matchers::{method, path};
-use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
-
-const TASK_POST: &str = "serp/google/organic/task_post";
-const TASK_POST_PATH: &str = "/v3/serp/google/organic/task_post";
-const TASK_ID: &str = "12191545-1535-0216-0000-46b7d9f7e8f4";
-/// Where the trimmed advanced result of the task is requested.
-const RESULT_AI: &str =
-    "/v3/serp/google/organic/task_get/advanced/12191545-1535-0216-0000-46b7d9f7e8f4.ai";
-/// Where its complete advanced result is requested.
-const RESULT_FULL: &str =
-    "/v3/serp/google/organic/task_get/advanced/12191545-1535-0216-0000-46b7d9f7e8f4";
-
-/// The arguments of a call that posts one task and waits for it.
-const WAIT: [&str; 6] = [
-    "api",
-    TASK_POST,
-    "keyword=rust cli",
-    "location_code=2840",
-    "language_code=en",
-    "--wait",
-];
-
-/// Answers a task post as the API does: one created task per task of the body, the first
-/// with [`TASK_ID`], each echoing what was posted in its `data`.
-struct Posted;
-
-impl Respond for Posted {
-    fn respond(&self, request: &Request) -> ResponseTemplate {
-        let body: Value = serde_json::from_slice(&request.body).expect("the body is JSON");
-        let tasks: Vec<Value> = body
-            .as_array()
-            .expect("the body is a list")
-            .iter()
-            .enumerate()
-            .map(|(n, task)| {
-                let id = if n == 0 {
-                    TASK_ID.to_owned()
-                } else {
-                    format!("12191545-1535-0216-0000-46b7d9f7e8f{n}")
-                };
-                json!({
-                    "id": id,
-                    "status_code": 20100,
-                    "status_message": "Task Created.",
-                    "time": "0.01 sec.",
-                    "cost": 0.0006,
-                    "result_count": 0,
-                    "path": ["v3", "serp", "google", "organic", "task_post"],
-                    "data": task,
-                    "result": null,
-                })
-            })
-            .collect();
-        ok(json!({
-            "version": "0.1.20250101",
-            "status_code": 20000,
-            "status_message": "Ok.",
-            "time": "0.02 sec.",
-            "cost": 0.0006 * tasks.len() as f64,
-            "tasks_count": tasks.len(),
-            "tasks_error": 0,
-            "tasks": tasks,
-        }))
-    }
-}
-
-/// The trimmed answer for a task that is not ready yet.
-fn queued(code: u32) -> ResponseTemplate {
-    ok(json!({"id": TASK_ID, "status_code": code, "status_message": "Task In Queue."}))
-}
-
-/// The trimmed result of the task: its service fields beside the fields of its result.
-fn ready() -> ResponseTemplate {
-    ok(json!({
-        "id": TASK_ID,
-        "status_code": 20000,
-        "status_message": "Ok.",
-        "keyword": "rust cli",
-        "items_count": 2,
-        "items": [
-            {"type": "organic", "rank_absolute": 1, "url": "https://www.rust-lang.org/"},
-            {"type": "organic", "rank_absolute": 2, "url": "https://rust-cli.github.io/book/"},
-        ],
-    }))
-}
-
-/// What `dfs` prints for [`ready`].
-fn printed_result() -> Value {
-    json!([{
-        "keyword": "rust cli",
-        "items_count": 2,
-        "items": [
-            {"type": "organic", "rank_absolute": 1, "url": "https://www.rust-lang.org/"},
-            {"type": "organic", "rank_absolute": 2, "url": "https://rust-cli.github.io/book/"},
-        ],
-    }])
-}
-
-/// A server that takes task posts, answers `pending` for the first `polls` requests to
-/// `result`, and `answer` after them.
-fn server(
-    result: &str,
-    polls: u64,
-    pending: impl Respond + 'static,
-    answer: impl Respond + 'static,
-) -> MockServer {
-    block_on(async {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path(TASK_POST_PATH))
-            .respond_with(Posted)
-            .mount(&server)
-            .await;
-        if polls > 0 {
-            Mock::given(method("GET"))
-                .and(path(result))
-                .respond_with(pending)
-                .up_to_n_times(polls)
-                .with_priority(1)
-                .mount(&server)
-                .await;
-        }
-        Mock::given(method("GET"))
-            .and(path(result))
-            .respond_with(answer)
-            .with_priority(2)
-            .mount(&server)
-            .await;
-        server
-    })
-}
-
-/// A server whose task is ready after two polls that find it queued.
-fn ready_after_two_polls() -> MockServer {
-    server(RESULT_AI, 2, queued(40602), ready())
-}
+use support::{
+    Dfs, RESULT_AI, RESULT_FULL, TASK_ID, TASK_POST, WAIT, ok, printed_result, queued, ready,
+    ready_after_two_polls, requests, requests_by, task_server,
+};
+use wiremock::{MockServer, Request, Respond, ResponseTemplate};
 
 fn dfs(server: &MockServer) -> Dfs {
     Dfs::new().signed_in_by_env().server(server)
 }
 
-/// The requests `server` received with this method.
-fn sent(server: &MockServer, verb: &str) -> Vec<Request> {
-    requests(server)
-        .into_iter()
-        .filter(|request| request.method.as_str() == verb)
-        .collect()
-}
-
 /// The JSON body of the one task post `server` received.
 fn posted_body(server: &MockServer) -> Value {
-    let posts = sent(server, "POST");
+    let posts = requests_by(server, "POST");
     assert_eq!(posts.len(), 1, "one task post");
     serde_json::from_slice(&posts[0].body).expect("the body is JSON")
 }
@@ -177,8 +36,8 @@ fn the_task_is_posted_once_polled_and_its_result_printed() {
 
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     assert_eq!(ran.json(), printed_result());
-    assert_eq!(sent(&server, "POST").len(), 1);
-    let polls = sent(&server, "GET");
+    assert_eq!(requests_by(&server, "POST").len(), 1);
+    let polls = requests_by(&server, "GET");
     assert_eq!(
         polls.len(),
         3,
@@ -224,7 +83,7 @@ fn the_run_is_recorded_and_its_id_printed_before_the_first_poll() {
         dir: unserved.ledger_dir(),
         recorded: Arc::clone(&recorded),
     };
-    let server = server(RESULT_AI, 1, first_poll, ready());
+    let server = task_server(RESULT_AI, 1, first_poll, ready());
     let dfs = unserved.server(&server);
 
     let ran = dfs.run(&WAIT);
@@ -282,13 +141,13 @@ fn a_tag_the_caller_gave_is_sent_unchanged() {
 #[test]
 fn the_still_queued_codes_mean_keep_waiting() {
     for code in [40601, 40602] {
-        let server = server(RESULT_AI, 3, queued(code), ready());
+        let server = task_server(RESULT_AI, 3, queued(code), ready());
 
         let ran = dfs(&server).run(&WAIT);
 
         assert_eq!(ran.code, 0, "{code}: {}", ran.stderr);
         assert_eq!(ran.json(), printed_result());
-        assert_eq!(sent(&server, "GET").len(), 4, "{code}");
+        assert_eq!(requests_by(&server, "GET").len(), 4, "{code}");
     }
 }
 
@@ -298,7 +157,7 @@ fn the_complete_result_is_requested_with_full() {
     let envelope = |code: u32, message: &str, result: Value| {
         ok(support::tasks(&[(code, message, 0.0, result)]))
     };
-    let server = server(
+    let server = task_server(
         RESULT_FULL,
         2,
         envelope(40601, "Task Handed.", Value::Null),
@@ -309,14 +168,14 @@ fn the_complete_result_is_requested_with_full() {
 
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     assert_eq!(ran.json(), json!([{"keyword": "rust cli", "items": []}]));
-    let polls = sent(&server, "GET");
+    let polls = requests_by(&server, "GET");
     assert_eq!(polls.len(), 3);
     assert!(polls.iter().all(|poll| poll.url.path() == RESULT_FULL));
 }
 
 #[test]
 fn a_task_never_ready_stops_at_the_wait_limit_with_exit_6() {
-    let server = server(RESULT_AI, 0, queued(40602), queued(40602));
+    let server = task_server(RESULT_AI, 0, queued(40602), queued(40602));
     let dfs = dfs(&server);
     let started = Instant::now();
 
@@ -351,7 +210,7 @@ fn a_task_never_ready_stops_at_the_wait_limit_with_exit_6() {
 
 #[test]
 fn the_wait_limit_is_the_flags_else_the_configs() {
-    let server = server(RESULT_AI, 0, queued(40602), queued(40602));
+    let server = task_server(RESULT_AI, 0, queued(40602), queued(40602));
     let dfs = dfs(&server);
     dfs.write_config("wait_limit = 1\n");
 
@@ -397,7 +256,7 @@ fn the_ledger_never_holds_a_result() {
 
 #[test]
 fn without_wait_a_task_post_prints_its_task_ids_and_returns() {
-    let server = server(RESULT_AI, 0, queued(40602), ready());
+    let server = task_server(RESULT_AI, 0, queued(40602), ready());
     let dfs = dfs(&server);
 
     let ran = dfs.run(&WAIT[..5]);

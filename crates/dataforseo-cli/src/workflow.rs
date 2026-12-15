@@ -40,6 +40,9 @@ pub const POLL_INTERVAL: Duration = Duration::from_secs(3);
 /// The status codes of a task that is not ready yet: handed to a worker, and in the queue.
 const QUEUED_CODES: [u32; 2] = [40601, 40602];
 
+/// The status code of a task whose results the API no longer holds.
+const EXPIRED_CODE: u32 = 40403;
+
 /// The result variant collected unless another is asked for.
 const DEFAULT_VARIANT: &str = "advanced";
 
@@ -210,7 +213,7 @@ pub fn run(
 }
 
 /// The wait limit: the flag's, else the config file's, else 100 seconds.
-fn wait_limit(shell: &Shell, flag: Option<u64>) -> Result<Duration, Failure> {
+pub fn wait_limit(shell: &Shell, flag: Option<u64>) -> Result<Duration, Failure> {
     let seconds = match flag {
         Some(seconds) => seconds,
         None => {
@@ -335,6 +338,8 @@ enum Fetched {
     Queued(u32),
     /// The task failed, or the API refused its result.
     Failed(Error),
+    /// The API no longer holds the task's result.
+    Expired,
     /// The request failed in a way that says nothing of the task, such as a network failure.
     Stopped(Error),
 }
@@ -343,13 +348,15 @@ impl Fetched {
     fn of(answer: Result<Response, Error>) -> Self {
         match answer {
             Ok(response) => match response.tasks().first().and_then(Task::error) {
+                Some(error) if error.api_code() == Some(EXPIRED_CODE) => Self::Expired,
                 Some(error) => match queued_code(error) {
                     Some(code) => Self::Queued(code),
                     None => Self::Failed(error.clone()),
                 },
                 None => Self::Ready(response),
             },
-            // A trimmed response has no envelope: a queued task is its top-level status.
+            // A trimmed response has no envelope: the task's status is its top-level one.
+            Err(error) if error.api_code() == Some(EXPIRED_CODE) => Self::Expired,
             Err(error) => match queued_code(&error) {
                 Some(code) => Self::Queued(code),
                 None if error.kind() == ErrorKind::ApiRejection
@@ -373,7 +380,8 @@ impl Collector<'_> {
     /// Fetches the result of every task of `run` that has not failed, a task collected
     /// before included, until each is fetched or failed or `deadline` comes. A request still
     /// running at the deadline is dropped: fetching a result again is free. The run's record
-    /// follows each change, and its status says where it ended.
+    /// follows each change, and its status says where it ended. When the API says a task's
+    /// results have expired, the run is marked expired and the collection stops.
     ///
     /// With `wait_first`, one interval passes before the first round, as after posting, when
     /// no task can be ready yet.
@@ -390,6 +398,7 @@ impl Collector<'_> {
         let mut outputs: Vec<Option<Vec<Value>>> = vec![None; run.tasks.len()];
         let mut collection = Collection::default();
         let mut wait = wait_first;
+        let mut expired = false;
         'rounds: loop {
             if wait {
                 sleep_until((Instant::now() + self.poll).min(deadline)).await;
@@ -431,6 +440,11 @@ impl Collector<'_> {
                         task.status_code = error.api_code();
                         task.message = Some(error.message().to_owned());
                     }
+                    Fetched::Expired => {
+                        expired = true;
+                        collection.stopped = Some(expired_failure(&run.id));
+                        break 'rounds;
+                    }
                     Fetched::Stopped(error) => {
                         collection.stopped = Some(Failure::from(&error));
                         break 'rounds;
@@ -445,7 +459,9 @@ impl Collector<'_> {
             }
         }
 
-        run.status = if !any_pending(run, &outputs) {
+        run.status = if expired {
+            RunStatus::Expired
+        } else if !any_pending(run, &outputs) {
             RunStatus::Complete
         } else if run
             .tasks
@@ -463,6 +479,16 @@ impl Collector<'_> {
         }
         Ok(collection)
     }
+}
+
+/// The failure of a run whose results the API no longer holds.
+pub fn expired_failure(id: &str) -> Failure {
+    Failure::new(
+        FailureKind::ApiRejection,
+        format!("the results of run {id} have expired: the API keeps them for 30 days"),
+    )
+    .with_api_code(EXPIRED_CODE)
+    .with_hint("Send the request again for new results, which costs again.")
 }
 
 /// Whether a task of the run has neither failed nor been fetched.
@@ -502,9 +528,9 @@ pub struct Report {
 }
 
 /// Prints what a collection gave: the results fetched on stdout, the run's summary on
-/// stderr, and the failure the run ended in, if any. Tasks still queued end it at the wait
-/// limit (exit 6); failed tasks in a failure of their own (exit 4) or a partial failure
-/// (exit 5).
+/// stderr, and the failure the run ended in, if any. Expired results end it as rejected
+/// (exit 4); tasks still queued at the wait limit (exit 6); failed tasks in a failure of
+/// their own (exit 4) or a partial failure (exit 5).
 pub fn finish(
     shell: &mut Shell,
     shape: &Shape,
@@ -545,7 +571,10 @@ pub fn finish(
         "Collect the rest later, at no cost, with `{}`.",
         report.resume
     );
-    let failure = if let Some(stopped) = collection.stopped {
+    let failure = if run.status == RunStatus::Expired {
+        // Nothing is left to collect, so no resume is offered.
+        collection.stopped
+    } else if let Some(stopped) = collection.stopped {
         let hint = match stopped.hint() {
             Some(hint) => format!("{hint} {resume}"),
             None => resume,

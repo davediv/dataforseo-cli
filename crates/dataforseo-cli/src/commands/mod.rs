@@ -6,6 +6,7 @@ pub mod api;
 pub mod auth;
 pub mod config;
 pub mod describe;
+pub mod runs;
 pub mod search;
 
 use crate::cli::Command;
@@ -20,6 +21,7 @@ pub fn execute(command: Command, shell: &mut Shell) -> Result<(), Failure> {
         Command::Auth(command) => auth::execute(command, shell),
         Command::Config(command) => config::execute(command, shell),
         Command::Describe(args) => describe::execute(args, shell),
+        Command::Runs(command) => runs::execute(command, shell),
         Command::Search(args) => search::execute(args, shell),
     }
 }
