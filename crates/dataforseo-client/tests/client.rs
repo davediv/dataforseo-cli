@@ -5,12 +5,14 @@
 
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use dataforseo_client::{Client, ClientBuilder, Error, ErrorKind, Event, Host, Method, USER_AGENT};
+use dataforseo_client::{
+    Client, ClientBuilder, Error, ErrorKind, Event, Host, Method, RetryPolicy, USER_AGENT,
+};
 use serde_json::{Value, json};
 use wiremock::matchers::{any, body_json, header, method, path};
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 const LOGIN: &str = "test-login@example.com";
 const PASSWORD: &str = "s3cret-T3st-Pa55";
@@ -19,8 +21,14 @@ const AUTH_TOKEN: &str = "dGVzdC1sb2dpbkBleGFtcGxlLmNvbTpzM2NyZXQtVDNzdC1QYTU1";
 const LIVE: &str = "serp/google/organic/live/advanced";
 const LIVE_PATH: &str = "/v3/serp/google/organic/live/advanced";
 
+/// The default number of retries, a millisecond apart, so that a test of a failure the
+/// client retries takes no time.
+const FAST_RETRIES: RetryPolicy = RetryPolicy::new(3, Duration::from_millis(1));
+
 fn builder(base_url: &str) -> ClientBuilder {
-    Client::builder(LOGIN, PASSWORD).base_url(base_url)
+    Client::builder(LOGIN, PASSWORD)
+        .base_url(base_url)
+        .retry_policy(FAST_RETRIES)
 }
 
 fn client_at(base_url: &str) -> Client {
@@ -747,12 +755,26 @@ async fn the_listener_hears_a_rejected_request_with_its_http_status() {
 }
 
 #[tokio::test]
-async fn the_listener_hears_a_request_that_got_no_response() {
+async fn the_listener_hears_each_attempt_at_a_request_that_got_no_response() {
     let (client, heard) = listening_client(&closed_url());
 
     client.get("appendix/user_data").await.unwrap_err();
 
-    assert_eq!(finished_status(&heard), None);
+    let heard = heard.lock().unwrap();
+    assert_eq!(
+        heard.len(),
+        8,
+        "the first attempt and three retries: {heard:?}"
+    );
+    for attempt in heard.chunks(2) {
+        assert!(
+            matches!(
+                attempt,
+                [Heard::Started(..), Heard::Finished(_, _, None, _)]
+            ),
+            "{attempt:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -790,4 +812,357 @@ async fn failures_say_whether_a_retry_may_help() {
     assert!(error_of(&gateway).await.is_retryable());
 
     assert!(error_at(&closed_url()).await.is_retryable());
+}
+
+// ---------------------------------------------------------- retries and pacing
+
+/// A server that gives the first `times` requests `failure`, and every later one a
+/// successful response.
+async fn server_failing(times: u64, failure: ResponseTemplate) -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(failure)
+        .up_to_n_times(times)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(200).set_body_json(envelope(vec![ok_task("a", 0.0)])))
+        .mount(&server)
+        .await;
+    server
+}
+
+/// How many requests `server` received.
+async fn received(server: &MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .expect("requests are recorded")
+        .len()
+}
+
+/// The answers the API documentation says to retry, as DataForSEO sends them: HTTP 500 for
+/// its `5xxxx` codes, and HTTP 500 on its own.
+fn temporary_failures() -> Vec<(String, ResponseTemplate)> {
+    let mut failures = vec![(
+        "40103".to_owned(),
+        ResponseTemplate::new(200).set_body_json(status_envelope(40103, "Try again later.")),
+    )];
+    for code in [50000, 50303, 50401, 50402] {
+        let body = status_envelope(code, "Internal Error.");
+        failures.push((
+            code.to_string(),
+            ResponseTemplate::new(500).set_body_json(body),
+        ));
+    }
+    failures.push((
+        "HTTP 500".to_owned(),
+        ResponseTemplate::new(500).set_body_raw("Internal Server Error", "text/plain"),
+    ));
+    failures
+}
+
+#[tokio::test]
+async fn a_temporary_failure_is_retried_until_an_attempt_succeeds() {
+    for (name, failure) in temporary_failures() {
+        let server = server_failing(3, failure).await;
+
+        let response = client(&server)
+            .post(LIVE, &json!([{}]))
+            .await
+            .unwrap_or_else(|error| panic!("{name}: the fourth attempt succeeds: {error}"));
+
+        assert!(response.all_succeeded(), "{name}");
+        assert_eq!(received(&server).await, 4, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn each_retry_waits_longer_than_the_one_before() {
+    let server = server_failing(
+        3,
+        ResponseTemplate::new(500).set_body_json(status_envelope(50000, "Internal Error.")),
+    )
+    .await;
+    let started = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&started);
+    let base = Duration::from_millis(20);
+    let client = builder(&server.uri())
+        .retry_policy(RetryPolicy::new(3, base))
+        .on_event(move |event| {
+            if matches!(event, Event::Started { .. }) {
+                sink.lock().unwrap().push(Instant::now());
+            }
+        })
+        .build()
+        .expect("the client builds");
+
+    client.get(LIVE).await.expect("the fourth attempt succeeds");
+
+    let started = started.lock().unwrap();
+    let gaps: Vec<Duration> = started.windows(2).map(|pair| pair[1] - pair[0]).collect();
+    assert_eq!(gaps.len(), 3, "{gaps:?}");
+    for (retry, gap) in (1..).zip(&gaps) {
+        assert!(*gap >= base * (1 << (retry - 1)), "{gaps:?}");
+    }
+    assert!(gaps[0] < gaps[1] && gaps[1] < gaps[2], "{gaps:?}");
+}
+
+#[tokio::test]
+async fn a_rate_limit_is_waited_out_and_retried() {
+    for code in [40202, 40209] {
+        let limited = ResponseTemplate::new(200).set_body_json(status_envelope(code, "Later."));
+        let server = server_failing(2, limited).await;
+
+        client(&server)
+            .get("appendix/user_data")
+            .await
+            .unwrap_or_else(|error| panic!("{code}: the third attempt succeeds: {error}"));
+
+        assert_eq!(received(&server).await, 3, "{code}");
+    }
+}
+
+#[tokio::test]
+async fn a_failure_is_given_back_once_three_retries_have_failed() {
+    for (status, code) in [(500, 50000), (200, 40202), (200, 40209)] {
+        let server = server_answering(status, status_envelope(code, "Later.")).await;
+
+        let error = error_of(&server).await;
+
+        assert_eq!(error.api_code(), Some(code));
+        assert_eq!(
+            (error.attempts(), error.retries_exhausted()),
+            (4, true),
+            "{code}"
+        );
+        assert!(error.is_retryable());
+        assert_eq!(error.is_rate_limit(), code != 50000);
+        assert_eq!(received(&server).await, 4, "{code}");
+    }
+}
+
+#[tokio::test]
+async fn a_validation_error_is_never_retried() {
+    let server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(status_envelope(40501, "Invalid Field: 'keyword'.")),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let error = client(&server)
+        .post(LIVE, &json!([{ "keyword": 1 }]))
+        .await
+        .expect_err("the call is rejected");
+
+    assert_eq!(error.api_code(), Some(40501));
+    assert_eq!((error.attempts(), error.retries_exhausted()), (1, false));
+    assert_eq!(received(&server).await, 1);
+}
+
+#[tokio::test]
+async fn a_task_that_failed_for_a_moment_does_not_send_the_whole_request_again() {
+    let server = server_answering(
+        200,
+        envelope(vec![
+            ok_task("paid", 0.002),
+            failed_task("later", 50000, "Internal Error."),
+        ]),
+    )
+    .await;
+
+    let response = client(&server)
+        .post(LIVE, &json!([{}, {}]))
+        .await
+        .expect("the envelope is accepted");
+
+    assert_eq!(response.failed_tasks().count(), 1);
+    assert_eq!(received(&server).await, 1);
+}
+
+#[tokio::test]
+async fn a_trimmed_response_is_retried_on_its_status_like_any_other() {
+    let trimmed = |code: u32, message: &str| {
+        ResponseTemplate::new(200)
+            .set_body_json(json!({"id": "t1", "status_code": code, "status_message": message}))
+    };
+    let path = format!("{LIVE}.ai");
+
+    let server = server_failing(1, trimmed(50402, "Try again.")).await;
+    client(&server)
+        .get(&path)
+        .await
+        .expect("the retry succeeds");
+    assert_eq!(received(&server).await, 2);
+
+    let server = server_answering(200, json!({"id": "t1", "status_code": 40501})).await;
+    let error = client(&server)
+        .get(&path)
+        .await
+        .expect_err("an invalid field");
+    assert_eq!(error.api_code(), Some(40501));
+    assert_eq!(received(&server).await, 1);
+}
+
+#[tokio::test]
+async fn a_connection_that_cannot_be_made_is_retried_then_given_up() {
+    let error = error_at(&closed_url()).await;
+
+    assert_eq!(error.kind(), ErrorKind::Network);
+    assert!(error.is_connect_failure());
+    assert_eq!((error.attempts(), error.retries_exhausted()), (4, true));
+}
+
+#[tokio::test]
+async fn a_timeout_after_the_request_was_sent_is_not_retried() {
+    let server = server_with(
+        ResponseTemplate::new(200)
+            .set_body_json(envelope(vec![]))
+            .set_delay(Duration::from_secs(5)),
+    )
+    .await;
+    let client = builder(&server.uri())
+        .timeout(Duration::from_millis(200))
+        .build()
+        .expect("the client builds");
+
+    let error = client
+        .post(LIVE, &json!([{}]))
+        .await
+        .expect_err("the call times out");
+
+    assert_eq!(error.kind(), ErrorKind::Network);
+    assert!(!error.is_connect_failure());
+    assert_eq!((error.attempts(), error.retries_exhausted()), (1, false));
+    assert_eq!(received(&server).await, 1);
+}
+
+#[tokio::test]
+async fn without_retries_a_failure_is_given_back_at_once() {
+    let server = server_answering(500, status_envelope(50000, "Internal Error.")).await;
+    let client = builder(&server.uri())
+        .retry_policy(RetryPolicy::none())
+        .build()
+        .expect("the client builds");
+
+    let error = client.get(LIVE).await.expect_err("the call fails");
+
+    assert_eq!((error.attempts(), error.retries_exhausted()), (1, true));
+    assert_eq!(received(&server).await, 1);
+}
+
+/// Answers every request with `answer`, after `hold`, and keeps the time each request
+/// arrived: a request is in flight at the server from then until `hold` later.
+struct Holding {
+    answer: ResponseTemplate,
+    hold: Duration,
+    arrived: Arc<Mutex<Vec<Instant>>>,
+}
+
+impl Respond for Holding {
+    fn respond(&self, _: &Request) -> ResponseTemplate {
+        self.arrived.lock().unwrap().push(Instant::now());
+        self.answer.clone().set_delay(self.hold)
+    }
+}
+
+/// The most requests that were in flight at once, each from its arrival until `hold` later.
+fn most_in_flight(arrived: &[Instant], hold: Duration) -> usize {
+    arrived
+        .iter()
+        .map(|&start| {
+            arrived
+                .iter()
+                .filter(|&&other| other <= start && start < other + hold)
+                .count()
+        })
+        .max()
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn a_burst_to_a_labs_endpoint_never_has_more_than_30_requests_in_flight() {
+    let labs = "dataforseo_labs/google/ranked_keywords/live";
+    let hold = Duration::from_millis(100);
+    let arrived = Arc::new(Mutex::new(Vec::new()));
+    let server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(Holding {
+            answer: ResponseTemplate::new(200).set_body_json(envelope(vec![ok_task("a", 0.0)])),
+            hold,
+            arrived: Arc::clone(&arrived),
+        })
+        .mount(&server)
+        .await;
+    let client = client(&server);
+
+    let mut calls = tokio::task::JoinSet::new();
+    for _ in 0..100 {
+        let client = client.clone();
+        calls.spawn(async move { client.post(labs, &json!([{}])).await.map(|_| ()) });
+    }
+    while let Some(call) = calls.join_next().await {
+        call.expect("the call runs to its end")
+            .expect("the call succeeds");
+    }
+
+    let arrived = arrived.lock().unwrap();
+    assert_eq!(arrived.len(), 100);
+    let most = most_in_flight(&arrived, hold);
+    assert!(most <= 30, "{most} requests were in flight at once");
+    assert!(most > 1, "the requests went out together");
+}
+
+#[tokio::test]
+async fn a_used_up_endpoint_holds_its_next_request_until_its_window_resets() {
+    let used_up = ResponseTemplate::new(200)
+        .insert_header("X-RateLimit-Limit", "2000")
+        .insert_header("X-RateLimit-Remaining", "0")
+        .set_body_json(envelope(vec![ok_task("a", 0.0)]));
+    let server = server_with(used_up).await;
+    let client = client(&server);
+    client
+        .post(LIVE, &json!([{}]))
+        .await
+        .expect("the call succeeds");
+
+    // The window lasts a minute: the next request to the endpoint, even from a clone of
+    // the client, is still waiting.
+    let clone = client.clone();
+    let body = json!([{}]);
+    let next = tokio::time::timeout(Duration::from_millis(300), clone.post(LIVE, &body));
+    assert!(next.await.is_err(), "the request waits for the window");
+    assert_eq!(received(&server).await, 1);
+
+    // Another endpoint does not wait.
+    client
+        .post("serp/google/maps/live/advanced", &json!([{}]))
+        .await
+        .expect("another endpoint answers at once");
+    assert_eq!(received(&server).await, 2);
+}
+
+#[tokio::test]
+async fn an_endpoint_with_requests_left_does_not_wait() {
+    let server = server_with(
+        ResponseTemplate::new(200)
+            .insert_header("X-RateLimit-Remaining", "1999")
+            .set_body_json(envelope(vec![ok_task("a", 0.0)])),
+    )
+    .await;
+    let client = client(&server);
+
+    for _ in 0..3 {
+        client
+            .post(LIVE, &json!([{}]))
+            .await
+            .expect("the call succeeds");
+    }
+
+    assert_eq!(received(&server).await, 3);
 }

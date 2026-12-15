@@ -10,7 +10,7 @@
 //! | 5 | Partial failure in a batch |
 //! | 6 | Wait limit reached; tasks still pending |
 //! | 7 | Cost cap reached |
-//! | 8 | Network failure, or rate limit still hit after retries |
+//! | 8 | Network failure, or rate limit or temporary failure still hit after retries |
 
 use dataforseo_client::{Error, ErrorKind};
 
@@ -36,7 +36,8 @@ pub enum FailureKind {
     WaitLimit = 6,
     /// The cost cap was reached.
     CostCap = 7,
-    /// The network failed, or a rate limit was still hit after the retries.
+    /// The network failed, or a rate limit or a temporary failure was still hit after the
+    /// retries.
     Network = 8,
 }
 
@@ -61,11 +62,12 @@ impl FailureKind {
     }
 }
 
-/// The class of a failed call: that of the client's error, except that a rate limit
-/// counts with the network failures. Both exit 8, and waiting may help with both.
+/// The class of a failed call: that of the client's error, except that a rate limit, and
+/// any failure the client retried until its retries ran out (such as `50000` or HTTP 500),
+/// count with the network failures. They all exit 8, and waiting may help with each.
 impl From<&Error> for FailureKind {
     fn from(error: &Error) -> Self {
-        if error.is_rate_limit() {
+        if error.is_rate_limit() || error.retries_exhausted() {
             Self::Network
         } else {
             error.kind().into()

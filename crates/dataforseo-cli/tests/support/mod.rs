@@ -11,6 +11,7 @@ use std::future::Future;
 use std::io::{self, Cursor, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use dataforseo_cli::env::Env;
 use dataforseo_cli::run;
@@ -36,6 +37,10 @@ password = "default-pw"
 login = "work@example.com"
 password = "work-pw"
 "#;
+
+/// The wait before the first retry of a failed request in every test, in place of the
+/// client's second, so that a failure the client retries takes no time.
+pub const RETRY_DELAY: Duration = Duration::from_millis(1);
 
 pub const LOGIN: &str = "test-login@example.com";
 pub const PASSWORD: &str = "s3cret-T3st-Pa55";
@@ -165,11 +170,14 @@ impl Dfs {
         ran
     }
 
-    /// Runs `dfs` with these arguments.
+    /// Runs `dfs` with these arguments. A failed request is retried as often as `dfs`
+    /// retries it, [`RETRY_DELAY`] apart.
     pub fn run(&self, arguments: &[&str]) -> Ran {
         let stdout = Capture::default();
         let stderr = Capture::default();
-        let mut env = Env::default().with_config_dir(self.config.path());
+        let mut env = Env::default()
+            .with_config_dir(self.config.path())
+            .with_retry_delay(RETRY_DELAY);
         for (name, value) in &self.vars {
             env = env.with_var(name, value.as_str());
         }

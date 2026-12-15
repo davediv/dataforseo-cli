@@ -10,6 +10,7 @@ use std::net::TcpListener;
 
 use clap::Parser;
 use dataforseo_cli::cli::{Cli, Format, GlobalOptions};
+use dataforseo_cli::env::Env;
 use dataforseo_cli::exit::{self, FailureKind};
 use dataforseo_cli::failure::Failure;
 use dataforseo_cli::run;
@@ -17,8 +18,8 @@ use dataforseo_cli::shell::{Io, Shell};
 use dataforseo_client::{Client, ErrorKind};
 use serde_json::{Value, json};
 use support::{
-    ACCOUNT_PATH, AUTH_TOKEN, Capture, LIVE, LIVE_PATH, LOGIN, PASSWORD, Panicking, json_error, ok,
-    serving, status_envelope, unauthorized,
+    ACCOUNT_PATH, AUTH_TOKEN, Capture, LIVE, LIVE_PATH, LOGIN, PASSWORD, Panicking, RETRY_DELAY,
+    json_error, ok, serving, status_envelope, unauthorized,
 };
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -74,12 +75,15 @@ struct Output {
 }
 
 impl Output {
+    /// The run's streams. A failed request is retried as often as `dfs` retries it,
+    /// [`RETRY_DELAY`] apart.
     fn io(&self, terminals: Terminals, no_color: bool) -> Io {
         Io {
             stdin_is_terminal: terminals.stdin,
             stdout_is_terminal: terminals.stdout,
             stderr_is_terminal: terminals.stderr,
             no_color,
+            env: Env::default().with_retry_delay(RETRY_DELAY),
             ..Io::new(self.stdout.clone(), self.stderr.clone())
         }
     }
@@ -187,14 +191,25 @@ async fn a_failed_call_exits_with_the_code_of_its_class() {
     assert_eq!(rejected.message(), "Invalid Field: 'keyword'.");
     assert!(!rejected.is_retryable());
 
+    // A temporary failure the client retried until its retries ran out exits like a
+    // network failure: waiting may help.
     let internal = failure_of(500, 50000, "Internal Error.").await;
-    assert_eq!(internal.exit_code(), 4);
+    assert_eq!(
+        (internal.exit_code(), internal.api_code()),
+        (8, Some(50000))
+    );
     assert!(internal.is_retryable());
 
     let network = failure_at(&closed_url()).await;
     assert_eq!(network.exit_code(), 8);
     assert_eq!(network.api_code(), None);
     assert!(network.is_retryable());
+    assert!(
+        network
+            .hint()
+            .unwrap()
+            .ends_with("Retrying later may help.")
+    );
 
     // A rate limit is no fault of the request: it exits like a network failure.
     for code in [40202, 40209] {
@@ -258,13 +273,30 @@ async fn a_reported_client_failure_carries_its_kind_api_code_message_and_retry_h
     assert_eq!(
         output.error(),
         json!({
-            "kind": "api_rejection",
+            "kind": "network",
             "api_code": 50000,
             "message": "Internal Error.",
+            "hint": "The request still failed after 4 attempts. Retrying later may help.",
             "retryable": true,
         })
     );
     assert_eq!(output.stdout.text(), "");
+}
+
+#[tokio::test]
+async fn a_failure_the_client_did_not_retry_keeps_its_class_and_has_no_retry_hint() {
+    let rejected = failure_of(200, 40501, "Invalid Field: 'keyword'.").await;
+
+    assert_eq!(rejected.kind(), FailureKind::ApiRejection);
+    assert_eq!(rejected.hint(), None);
+
+    // A gateway error is not one the API documentation says to retry: it is given back at
+    // once, and only says that a retry may help.
+    let page = ResponseTemplate::new(502).set_body_raw("<html>Bad Gateway</html>", "text/html");
+    let gateway = failure_at(&serving(page).await.uri()).await;
+    assert_eq!(gateway.kind(), FailureKind::Unexpected);
+    assert_eq!(gateway.hint(), None);
+    assert!(gateway.is_retryable());
 }
 
 // ------------------------------------------------------------- usage errors
@@ -579,11 +611,15 @@ async fn verbose_says_when_a_request_got_no_response() {
     let stderr = output.stderr.text();
     let lines: Vec<&str> = stderr.lines().collect();
     let request = format!("GET {base_url}{ACCOUNT_PATH}");
-    assert_eq!(lines[0], format!("request: {request}"));
-    assert!(
-        lines[1].starts_with(&format!("response: {request} no response after ")),
-        "{stderr}"
-    );
+    // The first attempt and each of the three retries.
+    assert_eq!(lines.len(), 8, "{stderr}");
+    for attempt in lines.chunks(2) {
+        assert_eq!(attempt[0], format!("request: {request}"));
+        assert!(
+            attempt[1].starts_with(&format!("response: {request} no response after ")),
+            "{stderr}"
+        );
+    }
     assert!(!stderr.contains(PASSWORD) && !stderr.contains(AUTH_TOKEN));
 }
 

@@ -145,17 +145,36 @@ impl fmt::Display for Failure {
 }
 
 /// A failure the client reported keeps its API code and its retry hint, and has the
-/// class [`FailureKind`] gives its error.
+/// class [`FailureKind`] gives its error. When the client's own retries ran out, the hint
+/// says how often it tried, and that retrying later may help.
 impl From<&dataforseo_client::Error> for Failure {
     fn from(error: &dataforseo_client::Error) -> Self {
         Self {
             kind: error.into(),
             api_code: error.api_code(),
             message: error.message().to_owned(),
-            hint: None,
-            retryable: error.is_retryable(),
+            hint: retries_hint(error),
+            retryable: error.is_retryable() || error.retries_exhausted(),
         }
     }
+}
+
+/// What to say about a failure the client retried until its retries ran out.
+fn retries_hint(error: &dataforseo_client::Error) -> Option<String> {
+    if !error.retries_exhausted() {
+        return None;
+    }
+    let attempts = match error.attempts() {
+        1 => "1 attempt".to_owned(),
+        attempts => format!("{attempts} attempts"),
+    };
+    Some(if error.is_rate_limit() {
+        format!(
+            "DataForSEO's rate limit was still reached after {attempts}. Retrying later may help."
+        )
+    } else {
+        format!("The request still failed after {attempts}. Retrying later may help.")
+    })
 }
 
 impl From<dataforseo_client::Error> for Failure {

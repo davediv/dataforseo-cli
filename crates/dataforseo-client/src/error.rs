@@ -27,6 +27,12 @@ pub struct Error {
     http_status: Option<u16>,
     message: String,
     source: Option<Arc<dyn StdError + Send + Sync>>,
+    /// The connection could not be made, so nothing was sent.
+    connect_failure: bool,
+    /// How many times the request was sent, retries included.
+    attempts: u32,
+    /// The client retried the failure as often as its retry policy allows.
+    retries_exhausted: bool,
 }
 
 impl Error {
@@ -37,6 +43,9 @@ impl Error {
             http_status: None,
             message: message.into(),
             source: None,
+            connect_failure: false,
+            attempts: 1,
+            retries_exhausted: false,
         }
     }
 
@@ -72,7 +81,41 @@ impl Error {
         } else {
             ErrorKind::Network
         };
-        Self::new(kind, error_chain(&err)).with_source(err)
+        let connect_failure = err.is_connect();
+        let mut error = Self::new(kind, error_chain(&err)).with_source(err);
+        error.connect_failure = connect_failure;
+        error
+    }
+
+    /// Records how many times the request was sent, and whether the client gave up because
+    /// its retries ran out.
+    pub(crate) fn after_attempts(mut self, attempts: u32, retries_exhausted: bool) -> Self {
+        self.attempts = attempts;
+        self.retries_exhausted = retries_exhausted;
+        self
+    }
+
+    /// Whether the client sends the request again after this failure, before it gives up:
+    /// a status code the API documentation says to retry, a rate limit, HTTP 500, or a
+    /// connection that could not be made.
+    ///
+    /// Narrower than [`Error::is_retryable`]. A timeout or a broken body after the request
+    /// went out is not sent again, because the API may have run, and charged for, the
+    /// request. Neither is any other `4xxxx` code, such as an invalid field: sending the same
+    /// request cannot change the answer.
+    pub(crate) fn is_retried_by_client(&self) -> bool {
+        match self.kind {
+            ErrorKind::Network => return self.connect_failure,
+            ErrorKind::Credentials => return false,
+            ErrorKind::ApiRejection | ErrorKind::Unexpected => {}
+        }
+        match self.api_code {
+            Some(code) if TEMPORARY_CODES.contains(&code) || RATE_LIMIT_CODES.contains(&code) => {
+                true
+            }
+            Some(code) if (40000..50000).contains(&code) => false,
+            _ => self.http_status == Some(500),
+        }
     }
 
     /// The class of the failure.
@@ -101,6 +144,9 @@ impl Error {
     /// True for a network failure, an HTTP 5xx answer, a rate limit, and the status codes
     /// the API documents as temporary. False for everything a retry cannot change, such as
     /// rejected credentials or an invalid field.
+    ///
+    /// The client retries some of these itself before it returns them: see
+    /// [`Error::retries_exhausted`].
     pub fn is_retryable(&self) -> bool {
         self.kind == ErrorKind::Network
             || self
@@ -117,6 +163,28 @@ impl Error {
     pub fn is_rate_limit(&self) -> bool {
         self.api_code
             .is_some_and(|code| RATE_LIMIT_CODES.contains(&code))
+    }
+
+    /// Whether the client could not connect to the API, so the request was never sent and
+    /// nothing was charged for it.
+    pub fn is_connect_failure(&self) -> bool {
+        self.connect_failure
+    }
+
+    /// How many times the client sent the request, the first time and each retry. 1 when it
+    /// did not retry, and for a failed task.
+    pub fn attempts(&self) -> u32 {
+        self.attempts
+    }
+
+    /// Whether the client retried this failure as often as its
+    /// [`RetryPolicy`](crate::RetryPolicy) allows, and the last attempt failed too.
+    ///
+    /// Only a failure the client retries can exhaust its retries: a temporary status code,
+    /// a rate limit, HTTP 500, or a connection that could not be made. Waiting before the
+    /// next call may help with each of them.
+    pub fn retries_exhausted(&self) -> bool {
+        self.retries_exhausted
     }
 }
 
@@ -209,5 +277,56 @@ mod tests {
         let not_found = Error::new(ErrorKind::Unexpected, "not JSON").with_http_status(404);
         assert!(!not_found.is_retryable());
         assert!(!Error::new(ErrorKind::Unexpected, "no envelope").is_retryable());
+    }
+
+    #[test]
+    fn the_client_resends_only_what_the_docs_call_temporary_and_rate_limits() {
+        for code in [40103, 50000, 50303, 50401, 50402, 40202, 40209] {
+            let error = Error::from_api_code(code, "Later.").with_http_status(200);
+            assert!(error.is_retried_by_client(), "{code}");
+        }
+        let internal = Error::new(ErrorKind::Unexpected, "not JSON").with_http_status(500);
+        assert!(internal.is_retried_by_client());
+        let odd_success = Error::new(ErrorKind::Unexpected, "success with HTTP 500")
+            .with_http_status(500)
+            .with_api_code(20000);
+        assert!(odd_success.is_retried_by_client());
+
+        let mut connect = Error::new(ErrorKind::Network, "connection refused");
+        connect.connect_failure = true;
+        assert!(connect.is_retried_by_client());
+        assert!(connect.is_connect_failure());
+    }
+
+    #[test]
+    fn the_client_never_resends_a_rejection_or_a_request_that_went_out() {
+        for code in [40100, 40101, 40200, 40400, 40501, 40503] {
+            let error = Error::from_api_code(code, "No.").with_http_status(200);
+            assert!(!error.is_retried_by_client(), "{code}");
+            // An invalid field stays invalid, whatever HTTP status it comes with.
+            assert!(
+                !error.with_http_status(500).is_retried_by_client(),
+                "{code}"
+            );
+        }
+        let credentials = Error::from_api_code(40100, "No.").with_http_status(401);
+        assert!(!credentials.is_retried_by_client());
+        for status in [502, 503, 404] {
+            let error = Error::new(ErrorKind::Unexpected, "not JSON").with_http_status(status);
+            assert!(!error.is_retried_by_client(), "HTTP {status}");
+        }
+        // A timeout after the request was sent: the API may have run it.
+        let timeout = Error::new(ErrorKind::Network, "operation timed out");
+        assert!(!timeout.is_connect_failure());
+        assert!(!timeout.is_retried_by_client());
+        assert!(timeout.is_retryable());
+    }
+
+    #[test]
+    fn an_error_counts_its_attempts() {
+        let error = Error::from_api_code(50000, "Internal Error.");
+        assert_eq!((error.attempts(), error.retries_exhausted()), (1, false));
+        let error = error.after_attempts(4, true);
+        assert_eq!((error.attempts(), error.retries_exhausted()), (4, true));
     }
 }

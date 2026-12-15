@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::env;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// The API login, used with [`PASSWORD_VAR`] in place of any profile.
 pub const LOGIN_VAR: &str = "DATAFORSEO_LOGIN";
@@ -34,6 +35,7 @@ pub struct Env {
     vars: HashMap<String, String>,
     config_dir: Option<PathBuf>,
     base_url: Option<String>,
+    retry_delay: Option<Duration>,
 }
 
 impl Env {
@@ -56,6 +58,7 @@ impl Env {
             vars,
             config_dir,
             base_url: None,
+            retry_delay: None,
         }
     }
 
@@ -78,6 +81,14 @@ impl Env {
         self
     }
 
+    /// Waits this long before the first retry of a failed request, in place of the client's
+    /// one second, so that a test of a failure the client retries takes no time. Only a test
+    /// sets it: no variable of the process does.
+    pub fn with_retry_delay(mut self, delay: Duration) -> Self {
+        self.retry_delay = Some(delay);
+        self
+    }
+
     /// The value of a variable, when it is set and not empty.
     pub fn var(&self, name: &str) -> Option<&str> {
         self.vars
@@ -94,5 +105,10 @@ impl Env {
     /// The base URL that replaces the API host, when a test set one.
     pub fn base_url(&self) -> Option<&str> {
         self.base_url.as_deref()
+    }
+
+    /// The wait before the first retry, when a test set one.
+    pub fn retry_delay(&self) -> Option<Duration> {
+        self.retry_delay
     }
 }

@@ -4,9 +4,11 @@ mod support;
 
 use serde_json::{Value, json};
 use support::{
-    Dfs, LIVE, LIVE_PATH, envelope, no_results, not_found, ok, requests, sent, server_with, tasks,
+    Dfs, LIVE, LIVE_PATH, block_on, envelope, no_results, not_found, ok, requests, sent,
+    server_with, status_envelope, tasks,
 };
-use wiremock::MockServer;
+use wiremock::matchers::any;
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// The path a Live call requests by default: its trimmed response.
 const LIVE_AI: &str = "/v3/serp/google/organic/live/advanced.ai";
@@ -314,6 +316,93 @@ fn a_rejected_request_exits_4() {
     assert_eq!(ran.code, 4);
     assert_eq!(ran.error()["api_code"], 40400);
     assert_eq!(ran.stdout, "");
+}
+
+/// A server that answers the first `times` requests with `failure`, and every later one
+/// with one successful SERP task.
+fn server_failing(times: u64, failure: ResponseTemplate) -> MockServer {
+    block_on(async {
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(failure)
+            .up_to_n_times(times)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(any())
+            .respond_with(ok(tasks(&[(20000, "Ok.", 0.002, serp_result())])))
+            .mount(&server)
+            .await;
+        server
+    })
+}
+
+#[test]
+fn a_failure_that_passes_is_retried_and_the_call_succeeds() {
+    let internal =
+        ResponseTemplate::new(500).set_body_json(status_envelope(50000, "Internal Error."));
+    let limited = ok(status_envelope(40202, "Rate limit per minute reached."));
+    for failure in [internal, limited] {
+        let server = server_failing(2, failure);
+
+        let ran = dfs(&server).run(&["api", LIVE, "keyword=x"]);
+
+        assert_eq!(ran.code, 0, "{}", ran.stderr);
+        assert_eq!(ran.json(), serp_result());
+        assert_eq!(requests(&server).len(), 3);
+    }
+}
+
+#[test]
+fn a_rate_limit_still_hit_after_three_retries_exits_8_saying_a_later_retry_may_help() {
+    for code in [40202, 40209] {
+        let server = server_with(ok(status_envelope(code, "Rate limit reached.")));
+
+        let ran = dfs(&server).run(&["api", LIVE, "keyword=x"]);
+        let error = ran.error();
+
+        assert_eq!(ran.code, 8, "{}", ran.stderr);
+        assert_eq!(ran.stdout, "");
+        assert_eq!(error["kind"], "network");
+        assert_eq!(error["api_code"], code);
+        assert_eq!(error["retryable"], true);
+        let hint = error["hint"].as_str().unwrap();
+        assert!(hint.contains("Retrying later may help"), "{hint}");
+        assert_eq!(
+            requests(&server).len(),
+            4,
+            "the first attempt and three retries"
+        );
+    }
+}
+
+#[test]
+fn a_temporary_failure_still_there_after_three_retries_exits_8() {
+    let internal =
+        ResponseTemplate::new(500).set_body_json(status_envelope(50000, "Internal Error."));
+    let server = server_with(internal);
+
+    let ran = dfs(&server).run(&["api", LIVE, "keyword=x"]);
+    let error = ran.error();
+
+    assert_eq!(ran.code, 8, "{}", ran.stderr);
+    assert_eq!(
+        (error["kind"].as_str(), error["api_code"].as_u64()),
+        (Some("network"), Some(50000))
+    );
+    assert_eq!(error["retryable"], true);
+    assert_eq!(requests(&server).len(), 4);
+}
+
+#[test]
+fn an_invalid_field_is_sent_once() {
+    let server = server_with(ok(status_envelope(40501, "Invalid Field: 'keyword'.")));
+
+    let ran = dfs(&server).run(&["api", LIVE, "keyword=x"]);
+
+    assert_eq!(ran.code, 4, "{}", ran.stderr);
+    assert_eq!(ran.error()["retryable"], false);
+    assert_eq!(requests(&server).len(), 1);
 }
 
 #[test]

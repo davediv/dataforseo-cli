@@ -14,7 +14,7 @@ use anstream::AutoStream;
 use anstream::stream::{AsLockedWrite, RawStream};
 use anstyle::{AnsiColor, Style};
 use clap::builder::StyledStr;
-use dataforseo_client::{Client, ClientBuilder, Event, Host};
+use dataforseo_client::{Client, ClientBuilder, Event, Host, RetryPolicy};
 
 use crate::cli::GlobalOptions;
 use crate::env::Env;
@@ -273,8 +273,11 @@ impl Shell {
     }
 
     /// Starts a client for these credentials, for the sandbox host with `--sandbox`. With
-    /// `--verbose` it logs every request and its timing to stderr; the log never holds the
-    /// credentials.
+    /// `--verbose` it logs every request and its timing to stderr, each retry included; the
+    /// log never holds the credentials.
+    ///
+    /// The client paces itself under the API's rate limits and retries a failure a retry
+    /// may fix, three times, as [`RetryPolicy::default`] says.
     pub fn client(&self, login: impl Into<String>, password: impl Into<String>) -> ClientBuilder {
         let host = if self.options.sandbox {
             Host::Sandbox
@@ -284,6 +287,10 @@ impl Shell {
         let mut builder = Client::builder(login, password).host(host);
         if let Some(url) = self.env.base_url() {
             builder = builder.base_url(url);
+        }
+        if let Some(delay) = self.env.retry_delay() {
+            let retries = RetryPolicy::default().max_retries();
+            builder = builder.retry_policy(RetryPolicy::new(retries, delay));
         }
         if !self.options.verbose {
             return builder;

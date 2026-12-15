@@ -10,6 +10,10 @@
 //! [`Response`] carries its own outcome. Results stay dynamic JSON
 //! ([`serde_json::Value`]); the crate has no typed response models.
 //!
+//! The client keeps under the API's rate limits on its own and retries the
+//! failures a retry may fix, as its [`RetryPolicy`] says, so that no caller
+//! has to.
+//!
 //! The [`catalogue`] describes every endpoint: its path, method, family, kind
 //! and parameters. It is built into the crate, so reading it needs no network.
 //!
@@ -18,6 +22,7 @@
 pub mod catalogue;
 mod client;
 mod error;
+mod pacing;
 mod response;
 
 pub use client::{
@@ -25,4 +30,5 @@ pub use client::{
     normalise_path, trimmed_path, untrimmed_path,
 };
 pub use error::{Error, ErrorKind};
+pub use pacing::RetryPolicy;
 pub use response::{Response, Task};

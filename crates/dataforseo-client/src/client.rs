@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::{Error, ErrorKind};
+use crate::pacing::{Endpoint, Pacer, RetryPolicy};
 use crate::response::{self, Response};
 
 /// The `User-Agent` sent with every request.
@@ -144,6 +145,9 @@ impl fmt::Debug for Secret {
 /// What a [`Client`] tells its listener about each request, so a caller can log requests
 /// and their timings.
 ///
+/// Each attempt is a request of its own: a call the client retries is heard once for each
+/// time it was sent.
+///
 /// An event never holds the credentials or the `Authorization` header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event<'a> {
@@ -177,7 +181,8 @@ impl fmt::Debug for Listener {
     }
 }
 
-/// Configures a [`Client`]: host, base-URL override, timeout and event listener.
+/// Configures a [`Client`]: host, base-URL override, timeout, retry policy and event
+/// listener.
 #[derive(Debug, Clone)]
 pub struct ClientBuilder {
     login: Secret,
@@ -185,6 +190,7 @@ pub struct ClientBuilder {
     host: Host,
     base_url: Option<String>,
     timeout: Duration,
+    retry_policy: RetryPolicy,
     listener: Option<Listener>,
 }
 
@@ -227,6 +233,13 @@ impl ClientBuilder {
         self
     }
 
+    /// Sets how often, and after how long a wait, a failure a retry may fix is retried.
+    /// [`RetryPolicy::default`] by default: three retries, after 1 s, 2 s and 4 s.
+    pub fn retry_policy(mut self, retry_policy: RetryPolicy) -> Self {
+        self.retry_policy = retry_policy;
+        self
+    }
+
     /// Calls `listener` with an [`Event`] before each request is sent and after it ends.
     ///
     /// The listener runs on the task that sends the request, so it should return quickly.
@@ -245,12 +258,15 @@ impl ClientBuilder {
             base_url,
             login: self.login,
             password: self.password,
+            retry_policy: self.retry_policy,
+            pacer: Arc::new(Pacer::new()),
             listener: self.listener,
         })
     }
 }
 
-/// The DataForSEO v3 client. Cheap to clone: clones share one connection pool.
+/// The DataForSEO v3 client. Cheap to clone: clones share one connection pool, and keep
+/// under the API's rate limits together (see [`Client::request`]).
 ///
 /// `Debug` shows neither the login nor the password.
 #[derive(Debug, Clone)]
@@ -260,13 +276,21 @@ pub struct Client {
     base_url: String,
     login: Secret,
     password: Secret,
+    retry_policy: RetryPolicy,
+    pacer: Arc<Pacer>,
     listener: Option<Listener>,
 }
+
+/// The header in which the API says how many requests the endpoint has left in the
+/// current window, one minute.
+const RATE_LIMIT_REMAINING: &str = "x-ratelimit-remaining";
 
 /// A response as it came off the wire, before its envelope is read.
 struct Reply {
     status: u16,
     content_type: Option<String>,
+    /// The `X-RateLimit-Remaining` header, when the response carries a number in it.
+    rate_limit_remaining: Option<u64>,
     body: Bytes,
 }
 
@@ -279,6 +303,7 @@ impl Client {
             host: Host::default(),
             base_url: None,
             timeout: DEFAULT_TIMEOUT,
+            retry_policy: RetryPolicy::default(),
             listener: None,
         }
     }
@@ -312,6 +337,14 @@ impl Client {
     /// `path` is normalised with [`normalise_path`]. `body`, when given, is sent as JSON.
     /// On success every task is returned, failed ones included: check each with
     /// [`crate::Task::error`], or all at once with [`Response::check`].
+    ///
+    /// The request waits, when it must, to keep the client and its clones under the API's
+    /// rate limits: the documented limits a minute, 30 requests at once to the APIs that
+    /// read DataForSEO's databases, and an endpoint whose last response said its window was
+    /// used up (`X-RateLimit-Remaining: 0`). A failure a retry may fix, such as `50000` or
+    /// a rate limit, is retried as the [`RetryPolicy`] says; a validation error never is.
+    /// When the retries run out, the last failure is returned, and
+    /// [`Error::retries_exhausted`] says so.
     pub async fn request(
         &self,
         method: Method,
@@ -319,21 +352,60 @@ impl Client {
         body: Option<&Value>,
     ) -> Result<Response, Error> {
         let url = self.url(path);
-        self.tell(Event::Started { method, url: &url });
+        let endpoint = Endpoint::of(path);
+        let trimmed = is_trimmed_path(path);
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            let error = match self.attempt(method, &url, &endpoint, body, trimmed).await {
+                Ok(response) => return Ok(response),
+                Err(error) => error,
+            };
+            if !error.is_retried_by_client() {
+                return Err(error.after_attempts(attempts, false));
+            }
+            if attempts > self.retry_policy.max_retries() {
+                return Err(error.after_attempts(attempts, true));
+            }
+            // When the failed response said the endpoint's window was used up, the pacer
+            // also holds the retry until the window has reset.
+            let delay = self.retry_policy.delay(attempts);
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+        }
+    }
+
+    /// Sends the request once, when the rate limits let it go, and reads its envelope.
+    async fn attempt(
+        &self,
+        method: Method,
+        url: &str,
+        endpoint: &Endpoint,
+        body: Option<&Value>,
+        trimmed: bool,
+    ) -> Result<Response, Error> {
+        let permit = self.pacer.admit(endpoint).await;
+        self.tell(Event::Started { method, url });
         let started = Instant::now();
-        let reply = self.exchange(method, &url, body).await;
+        let reply = self.exchange(method, url, body).await;
+        drop(permit);
         self.tell(Event::Finished {
             method,
-            url: &url,
+            url,
             http_status: reply.as_ref().ok().map(|reply| reply.status),
             elapsed: started.elapsed(),
         });
         let reply = reply?;
+        if let Some(remaining) = reply.rate_limit_remaining {
+            self.pacer
+                .observe(endpoint, remaining, tokio::time::Instant::now());
+        }
         response::parse(
             reply.status,
             reply.content_type.as_deref(),
             &reply.body,
-            is_trimmed_path(path),
+            trimmed,
         )
     }
 
@@ -358,10 +430,16 @@ impl Client {
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
+        let rate_limit_remaining = response
+            .headers()
+            .get(RATE_LIMIT_REMAINING)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse().ok());
         let body = response.bytes().await.map_err(Error::from_transport)?;
         Ok(Reply {
             status,
             content_type,
+            rate_limit_remaining,
             body,
         })
     }
