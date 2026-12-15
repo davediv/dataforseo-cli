@@ -35,9 +35,6 @@ fn serp_server() -> MockServer {
 }
 
 /// Signed in by the environment and pointed at `server`.
-fn dfs(server: &MockServer) -> Dfs {
-    Dfs::new().signed_in_by_env().server(server)
-}
 
 // ------------------------------------------------------------ the request
 
@@ -45,7 +42,7 @@ fn dfs(server: &MockServer) -> Dfs {
 fn a_post_body_is_one_task_with_values_of_the_catalogues_types() {
     let server = serp_server();
 
-    let ran = dfs(&server).run(&[
+    let ran = Dfs::signed_in_at(&server).run(&[
         "api",
         LIVE,
         "keyword=rust cli",
@@ -69,7 +66,7 @@ fn a_post_body_is_one_task_with_values_of_the_catalogues_types() {
 fn a_get_endpoint_is_sent_as_get_without_a_body() {
     let server = server_with(ok(envelope(support::user_data())));
 
-    let ran = dfs(&server).run(&["api", "appendix/user_data"]);
+    let ran = Dfs::signed_in_at(&server).run(&["api", "appendix/user_data"]);
 
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     let (method, path, _, body) = sent(&server);
@@ -84,7 +81,8 @@ fn a_get_endpoint_is_sent_as_get_without_a_body() {
 fn a_concrete_path_is_sent_to_that_path() {
     let server = serp_server();
 
-    let ran = dfs(&server).run(&["api", "serp/google/organic/task_get/advanced/0123-abcd"]);
+    let ran =
+        Dfs::signed_in_at(&server).run(&["api", "serp/google/organic/task_get/advanced/0123-abcd"]);
 
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     let (method, path, _, body) = sent(&server);
@@ -100,7 +98,7 @@ fn a_concrete_path_is_sent_to_that_path() {
 fn a_path_parameter_fills_its_segment_and_a_query_parameter_goes_in_the_query() {
     let server = serp_server();
 
-    let ran = dfs(&server).run(&[
+    let ran = Dfs::signed_in_at(&server).run(&[
         "api",
         "serp/google/organic/task_get/advanced/{id}",
         "id=0123-abcd",
@@ -120,7 +118,8 @@ fn a_path_parameter_fills_its_segment_and_a_query_parameter_goes_in_the_query() 
 fn a_template_path_without_its_parameter_is_a_usage_error() {
     let server = serp_server();
 
-    let ran = dfs(&server).run(&["api", "serp/google/organic/task_get/advanced/{id}"]);
+    let ran =
+        Dfs::signed_in_at(&server).run(&["api", "serp/google/organic/task_get/advanced/{id}"]);
 
     assert_eq!(ran.code, 2);
     assert!(ran.error()["hint"].as_str().unwrap().contains("id=<value>"));
@@ -136,7 +135,7 @@ fn the_data_flag_sends_its_body_unchanged_from_text_a_file_or_stdin() {
 
     for (data, stdin) in [(body, ""), (at_file.as_str(), ""), ("-", body)] {
         let server = serp_server();
-        let ran = dfs(&server)
+        let ran = Dfs::signed_in_at(&server)
             .stdin(stdin)
             .run(&["api", LIVE, "--data", data]);
 
@@ -159,7 +158,7 @@ fn a_body_that_is_not_json_or_a_body_beside_parameters_is_a_usage_error() {
         &["api", LIVE, "keyword"],
         &["api", LIVE, "keyword=a", "keyword=b"],
     ] {
-        let ran = dfs(&server).run(arguments);
+        let ran = Dfs::signed_in_at(&server).run(arguments);
         assert_eq!(ran.code, 2, "{arguments:?}: {}", ran.stderr);
         assert_eq!(ran.error()["kind"], "usage", "{arguments:?}");
     }
@@ -170,7 +169,7 @@ fn a_body_that_is_not_json_or_a_body_beside_parameters_is_a_usage_error() {
 fn a_value_of_the_wrong_type_names_the_parameter_and_its_type() {
     let server = serp_server();
 
-    let ran = dfs(&server).run(&["api", LIVE, "keyword=x", "location_code=abc"]);
+    let ran = Dfs::signed_in_at(&server).run(&["api", LIVE, "keyword=x", "location_code=abc"]);
     let message = ran.error()["message"].as_str().unwrap().to_owned();
 
     assert_eq!(ran.code, 2);
@@ -186,7 +185,7 @@ fn a_value_of_the_wrong_type_names_the_parameter_and_its_type() {
 fn an_unknown_parameter_name_suggests_the_nearest_and_sends_nothing() {
     let server = serp_server();
 
-    let ran = dfs(&server).run(&["api", LIVE, "keywrd=x"]);
+    let ran = Dfs::signed_in_at(&server).run(&["api", LIVE, "keywrd=x"]);
     let error = ran.error();
 
     assert_eq!(ran.code, 2);
@@ -201,7 +200,7 @@ fn a_missing_required_parameter_is_left_for_the_api_to_reject() {
     let answer = tasks(&[(40503, "'keyword' field is required.", 0.0, Value::Null)]);
     let server = server_with(ok(answer));
 
-    let ran = dfs(&server).run(&["api", LIVE, "location_code=2840"]);
+    let ran = Dfs::signed_in_at(&server).run(&["api", LIVE, "location_code=2840"]);
 
     assert_eq!(ran.code, 4, "{}", ran.stderr);
     let (_, _, _, body) = sent(&server);
@@ -214,7 +213,7 @@ fn a_missing_required_parameter_is_left_for_the_api_to_reject() {
 fn stdout_is_the_result_payload_alone() {
     let server = serp_server();
 
-    let ran = dfs(&server).run(&["api", LIVE, "keyword=rust cli"]);
+    let ran = Dfs::signed_in_at(&server).run(&["api", LIVE, "keyword=rust cli"]);
     let result = ran.json();
 
     assert_eq!(ran.code, 0, "{}", ran.stderr);
@@ -231,7 +230,7 @@ fn stdout_is_the_result_payload_alone() {
 fn stderr_has_one_summary_line_with_status_tasks_items_cost_and_time() {
     let server = serp_server();
 
-    let ran = dfs(&server).run(&["api", LIVE, "keyword=rust cli"]);
+    let ran = Dfs::signed_in_at(&server).run(&["api", LIVE, "keyword=rust cli"]);
     let summary = ran.stderr.trim_end();
 
     assert_eq!(ran.stderr.lines().count(), 1, "{:?}", ran.stderr);
@@ -246,7 +245,7 @@ fn stderr_has_one_summary_line_with_status_tasks_items_cost_and_time() {
 fn raw_prints_the_whole_response_with_its_envelope() {
     let server = serp_server();
 
-    let ran = dfs(&server).run(&["api", LIVE, "keyword=rust cli", "--raw"]);
+    let ran = Dfs::signed_in_at(&server).run(&["api", LIVE, "keyword=rust cli", "--raw"]);
     let response = ran.json();
 
     assert_eq!(ran.code, 0, "{}", ran.stderr);
@@ -261,7 +260,7 @@ fn a_task_with_no_search_results_prints_an_empty_result_and_exits_0() {
     let answer = tasks(&[(40102, "No Search Results.", 0.002, Value::Null)]);
     let server = server_with(ok(answer));
 
-    let ran = dfs(&server).run(&["api", LIVE, "keyword=zzzqqq"]);
+    let ran = Dfs::signed_in_at(&server).run(&["api", LIVE, "keyword=zzzqqq"]);
 
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     assert_eq!(ran.stdout, "[]\n");
@@ -276,7 +275,7 @@ fn the_results_of_several_tasks_are_one_array() {
     ]);
     let server = server_with(ok(answer));
 
-    let ran = dfs(&server).run(&["api", LIVE, "--data", "[{},{}]"]);
+    let ran = Dfs::signed_in_at(&server).run(&["api", LIVE, "--data", "[{},{}]"]);
 
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     assert_eq!(ran.json().as_array().unwrap().len(), 2);
@@ -294,7 +293,7 @@ fn an_api_rejection_exits_4_with_the_structured_error() {
     let answer = tasks(&[(40501, "Invalid Field: 'keyword'.", 0.0, Value::Null)]);
     let server = server_with(ok(answer));
 
-    let ran = dfs(&server).run(&["api", LIVE]);
+    let ran = Dfs::signed_in_at(&server).run(&["api", LIVE]);
     let mut lines = ran.stderr.lines();
     let summary = lines.next().unwrap();
     let error: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
@@ -311,7 +310,7 @@ fn an_api_rejection_exits_4_with_the_structured_error() {
 fn a_rejected_request_exits_4() {
     let server = server_with(not_found());
 
-    let ran = dfs(&server).run(&["api", LIVE, "keyword=x"]);
+    let ran = Dfs::signed_in_at(&server).run(&["api", LIVE, "keyword=x"]);
 
     assert_eq!(ran.code, 4);
     assert_eq!(ran.error()["api_code"], 40400);
@@ -345,7 +344,7 @@ fn a_failure_that_passes_is_retried_and_the_call_succeeds() {
     for failure in [internal, limited] {
         let server = server_failing(2, failure);
 
-        let ran = dfs(&server).run(&["api", LIVE, "keyword=x"]);
+        let ran = Dfs::signed_in_at(&server).run(&["api", LIVE, "keyword=x"]);
 
         assert_eq!(ran.code, 0, "{}", ran.stderr);
         assert_eq!(ran.json(), serp_result());
@@ -358,7 +357,7 @@ fn a_rate_limit_still_hit_after_three_retries_exits_8_saying_a_later_retry_may_h
     for code in [40202, 40209] {
         let server = server_with(ok(status_envelope(code, "Rate limit reached.")));
 
-        let ran = dfs(&server).run(&["api", LIVE, "keyword=x"]);
+        let ran = Dfs::signed_in_at(&server).run(&["api", LIVE, "keyword=x"]);
         let error = ran.error();
 
         assert_eq!(ran.code, 8, "{}", ran.stderr);
@@ -382,7 +381,7 @@ fn a_temporary_failure_still_there_after_three_retries_exits_8() {
         ResponseTemplate::new(500).set_body_json(status_envelope(50000, "Internal Error."));
     let server = server_with(internal);
 
-    let ran = dfs(&server).run(&["api", LIVE, "keyword=x"]);
+    let ran = Dfs::signed_in_at(&server).run(&["api", LIVE, "keyword=x"]);
     let error = ran.error();
 
     assert_eq!(ran.code, 8, "{}", ran.stderr);
@@ -398,7 +397,7 @@ fn a_temporary_failure_still_there_after_three_retries_exits_8() {
 fn an_invalid_field_is_sent_once() {
     let server = server_with(ok(status_envelope(40501, "Invalid Field: 'keyword'.")));
 
-    let ran = dfs(&server).run(&["api", LIVE, "keyword=x"]);
+    let ran = Dfs::signed_in_at(&server).run(&["api", LIVE, "keyword=x"]);
 
     assert_eq!(ran.code, 4, "{}", ran.stderr);
     assert_eq!(ran.error()["retryable"], false);
@@ -413,8 +412,8 @@ fn some_tasks_failing_prints_the_others_and_exits_5() {
     ]);
     let server = server_with(ok(answer));
 
-    let ran = dfs(&server).run(&["api", LIVE, "--data", "[{},{}]"]);
-    let error: Value = serde_json::from_str(ran.stderr.lines().last().unwrap()).unwrap();
+    let ran = Dfs::signed_in_at(&server).run(&["api", LIVE, "--data", "[{},{}]"]);
+    let error = ran.last_error();
 
     assert_eq!(ran.code, 5);
     assert_eq!(ran.json(), serp_result());
@@ -430,8 +429,15 @@ fn a_filter_that_fails_on_the_answer_still_leaves_the_summary_and_the_task_failu
     ]);
     let server = server_with(ok(answer));
 
-    let ran = dfs(&server).run(&["api", LIVE, "--data", "[{},{}]", "--jq", "error(\"boom\")"]);
-    let error: Value = serde_json::from_str(ran.stderr.lines().last().unwrap()).unwrap();
+    let ran = Dfs::signed_in_at(&server).run(&[
+        "api",
+        LIVE,
+        "--data",
+        "[{},{}]",
+        "--jq",
+        "error(\"boom\")",
+    ]);
+    let error = ran.last_error();
 
     assert_eq!(ran.code, 5, "{}", ran.stderr);
     assert_eq!(ran.stdout, "");
@@ -505,7 +511,8 @@ const UNKNOWN_PATH: &str = "/v3/serp/not/a/real/path";
 fn a_path_outside_the_catalogue_is_sent_as_given_with_a_warning() {
     let server = serp_server();
 
-    let ran = dfs(&server).run(&["api", UNKNOWN, "keywrd=x", "depth=20", "flag=true"]);
+    let ran =
+        Dfs::signed_in_at(&server).run(&["api", UNKNOWN, "keywrd=x", "depth=20", "flag=true"]);
     let warning = ran.stderr.lines().next().unwrap();
 
     assert_eq!(ran.code, 0, "{}", ran.stderr);
@@ -528,7 +535,7 @@ fn a_path_outside_the_catalogue_is_sent_as_given_with_a_warning() {
 fn a_path_outside_the_catalogue_without_parameters_is_a_get() {
     let server = serp_server();
 
-    let ran = dfs(&server).run(&["api", UNKNOWN]);
+    let ran = Dfs::signed_in_at(&server).run(&["api", UNKNOWN]);
 
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     let (method, path, _, body) = sent(&server);
@@ -542,7 +549,7 @@ fn a_path_outside_the_catalogue_without_parameters_is_a_get() {
 fn a_path_outside_the_catalogue_reports_the_apis_rejection() {
     let server = server_with(not_found());
 
-    let ran = dfs(&server).run(&["api", UNKNOWN]);
+    let ran = Dfs::signed_in_at(&server).run(&["api", UNKNOWN]);
 
     assert_eq!(ran.code, 4);
     assert!(ran.stderr.starts_with("warning: "), "{}", ran.stderr);
@@ -572,7 +579,7 @@ fn the_method_flag_overrides_the_method() {
         ),
     ] {
         let server = serp_server();
-        let ran = dfs(&server).run(arguments);
+        let ran = Dfs::signed_in_at(&server).run(arguments);
 
         assert_eq!(ran.code, 0, "{arguments:?}: {}", ran.stderr);
         let (sent_method, _, sent_query, sent_body) = sent(&server);
@@ -591,7 +598,7 @@ fn a_get_with_a_body_is_a_usage_error() {
         &["api", LIVE, "keyword=x", "--method", "get"],
         &["api", LIVE, "--method", "put"],
     ] {
-        let ran = dfs(&server).run(arguments);
+        let ran = Dfs::signed_in_at(&server).run(arguments);
         assert_eq!(ran.code, 2, "{arguments:?}: {}", ran.stderr);
     }
     assert!(requests(&server).is_empty());
@@ -758,7 +765,7 @@ fn trimmed_answer() -> Value {
 fn a_trimmed_response_prints_its_result_without_the_service_fields() {
     let server = server_with(ok(trimmed_answer()));
 
-    let ran = dfs(&server).run(&["api", LIVE, "keyword=rust cli"]);
+    let ran = Dfs::signed_in_at(&server).run(&["api", LIVE, "keyword=rust cli"]);
     let summary = ran.stderr.trim_end();
 
     assert_eq!(ran.code, 0, "{}", ran.stderr);
@@ -773,7 +780,7 @@ fn a_trimmed_response_prints_its_result_without_the_service_fields() {
 fn raw_prints_a_trimmed_response_as_it_was_sent() {
     let server = server_with(ok(trimmed_answer()));
 
-    let ran = dfs(&server).run(&["api", LIVE, "keyword=rust cli", "--raw"]);
+    let ran = Dfs::signed_in_at(&server).run(&["api", LIVE, "keyword=rust cli", "--raw"]);
 
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     assert_eq!(ran.json(), trimmed_answer());
@@ -783,7 +790,7 @@ fn raw_prints_a_trimmed_response_as_it_was_sent() {
 fn raw_with_full_prints_the_complete_envelope() {
     let server = serp_server();
 
-    let ran = dfs(&server).run(&["api", LIVE, "keyword=rust cli", "--raw", "--full"]);
+    let ran = Dfs::signed_in_at(&server).run(&["api", LIVE, "keyword=rust cli", "--raw", "--full"]);
 
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     assert_eq!(ran.json()["tasks"][0]["result"], serp_result());
@@ -795,8 +802,8 @@ fn raw_with_full_prints_the_complete_envelope() {
 fn a_trimmed_response_with_no_search_results_prints_an_empty_result_and_exits_0() {
     let server = server_with(ok(no_results()));
 
-    let ran = dfs(&server).run(&["api", LIVE, "keyword=zzzqqq"]);
-    let raw = dfs(&server).run(&["api", LIVE, "keyword=zzzqqq", "--raw"]);
+    let ran = Dfs::signed_in_at(&server).run(&["api", LIVE, "keyword=zzzqqq"]);
+    let raw = Dfs::signed_in_at(&server).run(&["api", LIVE, "keyword=zzzqqq", "--raw"]);
 
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     assert_eq!(ran.stdout, "[]\n");
@@ -819,7 +826,7 @@ fn a_trimmed_response_that_failed_exits_4() {
     });
     let server = server_with(ok(answer));
 
-    let ran = dfs(&server).run(&["api", LIVE, "keyword=x"]);
+    let ran = Dfs::signed_in_at(&server).run(&["api", LIVE, "keyword=x"]);
 
     assert_eq!(ran.code, 4);
     assert_eq!(ran.error()["api_code"], 40501);
@@ -832,7 +839,7 @@ fn a_trimmed_response_that_failed_exits_4() {
 fn fields_keep_the_named_keys_of_each_item() {
     let server = server_with(ok(trimmed_answer()));
 
-    let ran = dfs(&server).run(&[
+    let ran = Dfs::signed_in_at(&server).run(&[
         "api",
         LIVE,
         "keyword=rust cli",
@@ -854,7 +861,7 @@ fn fields_keep_the_named_keys_of_each_item() {
 fn fields_reach_nested_values_by_dotted_path() {
     let server = serp_server();
 
-    let ran = dfs(&server).run(&[
+    let ran = Dfs::signed_in_at(&server).run(&[
         "api",
         LIVE,
         "keyword=rust cli",
@@ -877,7 +884,7 @@ fn fields_reach_nested_values_by_dotted_path() {
 fn jq_filters_the_result() {
     let server = serp_server();
 
-    let ran = dfs(&server).run(&["api", LIVE, "keyword=rust cli", "--jq", "length"]);
+    let ran = Dfs::signed_in_at(&server).run(&["api", LIVE, "keyword=rust cli", "--jq", "length"]);
 
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     assert_eq!(ran.stdout, "1\n");
@@ -887,7 +894,7 @@ fn jq_filters_the_result() {
 fn fields_are_applied_before_jq() {
     let server = server_with(ok(trimmed_answer()));
 
-    let ran = dfs(&server).run(&[
+    let ran = Dfs::signed_in_at(&server).run(&[
         "api",
         LIVE,
         "keyword=x",
@@ -905,7 +912,8 @@ fn fields_are_applied_before_jq() {
 fn a_filter_with_several_outputs_prints_one_per_line() {
     let server = server_with(ok(trimmed_answer()));
 
-    let ran = dfs(&server).run(&["api", LIVE, "keyword=x", "--jq", ".[0].items[].url"]);
+    let ran =
+        Dfs::signed_in_at(&server).run(&["api", LIVE, "keyword=x", "--jq", ".[0].items[].url"]);
 
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     assert_eq!(
@@ -918,7 +926,7 @@ fn a_filter_with_several_outputs_prints_one_per_line() {
 fn an_invalid_jq_filter_exits_2_with_the_parsers_message_and_sends_nothing() {
     let server = serp_server();
 
-    let ran = dfs(&server).run(&["api", LIVE, "keyword=x", "--jq", ".["]);
+    let ran = Dfs::signed_in_at(&server).run(&["api", LIVE, "keyword=x", "--jq", ".["]);
     let message = ran.error()["message"].as_str().unwrap().to_owned();
 
     assert_eq!(ran.code, 2);
@@ -929,7 +937,7 @@ fn an_invalid_jq_filter_exits_2_with_the_parsers_message_and_sends_nothing() {
 #[test]
 fn jq_runs_over_the_raw_response_and_the_dry_run() {
     let server = serp_server();
-    let ran = dfs(&server).run(&[
+    let ran = Dfs::signed_in_at(&server).run(&[
         "api",
         LIVE,
         "keyword=x",

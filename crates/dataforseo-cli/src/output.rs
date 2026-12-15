@@ -5,11 +5,16 @@
 //! pipe gets JSON on one line. NDJSON, CSV and the table print one line per row (see
 //! [`rows`]), with a nested value written as JSON text in its cell. Colour appears only on
 //! a terminal that allows it.
+//!
+//! It also holds what the API commands share about the results they print: the rows of a
+//! response, and the summary line they write on stderr after them.
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
+use std::time::Duration;
 
 use anstyle::Style;
+use dataforseo_client::{Response, Task};
 use serde_json::Value;
 use unicode_width::UnicodeWidthStr;
 
@@ -85,6 +90,82 @@ pub fn rows_in(result: &Value) -> usize {
         Some(Value::Array(items)) => items.len(),
         Some(Value::Null) => 0,
         _ => 1,
+    }
+}
+
+/// The `result` of every task of a response that did not fail, in one list.
+pub fn results(response: Response) -> Vec<Value> {
+    let mut results = Vec::new();
+    for task in response.into_tasks().into_iter().filter(Task::is_success) {
+        match task.into_result() {
+            Value::Array(items) => results.extend(items),
+            Value::Null => {}
+            other => results.push(other),
+        }
+    }
+    results
+}
+
+/// The [`rows`] the results of a response's successful tasks hold.
+pub fn items_in(response: &Response) -> usize {
+    response
+        .successful_tasks()
+        .filter_map(|task| task.result().as_array())
+        .flatten()
+        .map(rows_in)
+        .sum()
+}
+
+/// `count` and `noun`, plural unless the count is one: `1 task`, `0 items`.
+pub fn counted(count: usize, noun: &str) -> String {
+    if count == 1 {
+        format!("1 {noun}")
+    } else {
+        format!("{count} {noun}s")
+    }
+}
+
+/// A cost in USD with up to six decimals and no trailing zeros: `0.002`, `0`.
+pub fn cost(usd: f64) -> String {
+    let text = format!("{usd:.6}");
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+/// The end of the summary line of a call: the tasks that failed, the rows, the actual cost
+/// and the time taken, such as `, 1 failed · 100 items · 0.002 USD · 1.24 s`.
+pub fn summary_tail(failed: usize, items: usize, usd: Option<f64>, elapsed: Duration) -> String {
+    let mut tail = String::new();
+    if failed > 0 {
+        let _ = write!(tail, ", {failed} failed");
+    }
+    let usd = usd.map_or_else(
+        || "no cost reported".to_owned(),
+        |usd| format!("{} USD", cost(usd)),
+    );
+    let _ = write!(
+        tail,
+        " · {} · {usd} · {:.2} s",
+        counted(items, "item"),
+        elapsed.as_secs_f64()
+    );
+    tail
+}
+
+/// How a call ends once its output is printed: its failure when it has one, whatever
+/// printing made of it (a print error then is only a warning); otherwise the print's
+/// outcome.
+pub fn conclude(
+    shell: &Shell,
+    failure: Option<Failure>,
+    printed: Result<(), Failure>,
+) -> Result<(), Failure> {
+    match (failure, printed) {
+        (Some(failure), Err(unprinted)) => {
+            shell.warn(unprinted.message());
+            Err(failure)
+        }
+        (Some(failure), Ok(())) => Err(failure),
+        (None, printed) => printed,
     }
 }
 
@@ -315,8 +396,36 @@ pub fn text_of(value: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_cost_has_no_trailing_zeros() {
+        assert_eq!(cost(0.002), "0.002");
+        assert_eq!(cost(0.0), "0");
+        assert_eq!(cost(1.5), "1.5");
+        assert_eq!(cost(0.000_123_4), "0.000123");
+    }
+
+    #[test]
+    fn counts_are_singular_for_one() {
+        assert_eq!(counted(1, "task"), "1 task");
+        assert_eq!(counted(0, "item"), "0 items");
+    }
+
+    #[test]
+    fn a_summary_ends_with_failures_items_cost_and_time() {
+        let second = Duration::from_millis(1240);
+        assert_eq!(
+            summary_tail(0, 100, Some(0.002), second),
+            " · 100 items · 0.002 USD · 1.24 s"
+        );
+        assert_eq!(
+            summary_tail(1, 1, None, second),
+            ", 1 failed · 1 item · no cost reported · 1.24 s"
+        );
+    }
 
     fn columns(names: &[&str]) -> Vec<String> {
         names.iter().map(|name| (*name).to_owned()).collect()

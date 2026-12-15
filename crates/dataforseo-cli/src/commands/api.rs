@@ -18,16 +18,14 @@
 //! [`crate::workflow`]): it records the run, waits for the tasks within the wait limit, and
 //! prints their results as a Live call prints its own.
 
-use std::fmt;
 use std::fs;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use clap::{Args, ValueEnum};
 use dataforseo_client::catalogue::{Catalogue, Endpoint, Kind};
-use dataforseo_client::{Method, Response, Task, normalise_path, trimmed_path, untrimmed_path};
+use dataforseo_client::{Method, Response, normalise_path, trimmed_path, untrimmed_path};
 use serde_json::{Map, Value, json};
 
-use crate::exit::FailureKind;
 use crate::failure::Failure;
 use crate::request::Request;
 use crate::shape::{Shape, ShapeArgs};
@@ -133,7 +131,7 @@ pub fn execute(args: ApiArgs, shell: &mut Shell) -> Result<(), Failure> {
     let endpoint = catalogue.get(path);
     let plan = args
         .wait
-        .then(|| Plan::new(catalogue, endpoint, path, args.result.as_deref()))
+        .then(|| Plan::new(catalogue, path, args.result.as_deref()))
         .transpose()?;
     if endpoint.is_none() {
         shell.warn(&not_in_catalogue(catalogue, path));
@@ -163,13 +161,25 @@ pub fn execute(args: ApiArgs, shell: &mut Shell) -> Result<(), Failure> {
     let client = credentials::client(shell)?;
     let sent = client.request(request.method, &request.path, request.body.as_ref());
     let response = shell.block_on(sent)??;
-    let summary = Summary::of(&response, started.elapsed());
-    let (tasks, failed) = (summary.tasks, summary.failed);
-    let summary = summary.to_string();
+    // The summary line, such as `20000 Ok. · 1 task · 100 items · 0.002 USD · 1.24 s`.
+    let tasks = response.tasks().len();
+    let failed = response.failed_tasks().count();
+    let summary = format!(
+        "{} {} · {}{}",
+        response.status_code(),
+        response.status_message(),
+        output::counted(tasks, "task"),
+        output::summary_tail(
+            failed,
+            output::items_in(&response),
+            response.total_cost(),
+            started.elapsed()
+        )
+    );
     let failure = response
         .check()
         .err()
-        .map(|first| task_failure(Failure::from(&first), failed, tasks));
+        .map(|first| Failure::from(&first).of_tasks(failed, tasks));
 
     let queued = endpoint.is_some_and(|endpoint| endpoint.kind() == Kind::TaskPost);
     let printed = if args.raw {
@@ -179,19 +189,12 @@ pub fn execute(args: ApiArgs, shell: &mut Shell) -> Result<(), Failure> {
     } else if queued {
         shape.print(shell, task_ids(&response))
     } else {
-        shape.print(shell, results(response))
+        shape.print(shell, Value::Array(output::results(response)))
     };
     // The call is over and paid for: its summary and its outcome are told whatever
     // printing made of it.
     shell.note(&summary);
-    match (failure, printed) {
-        (Some(failure), Err(unprinted)) => {
-            shell.warn(unprinted.message());
-            Err(failure)
-        }
-        (Some(failure), Ok(())) => Err(failure),
-        (None, printed) => printed,
-    }
+    output::conclude(shell, failure, printed)
 }
 
 /// The warning for a path the catalogue does not hold, naming the nearest path it does.
@@ -234,25 +237,6 @@ fn read_body(shell: &mut Shell, data: &str) -> Result<Value, Failure> {
         .map_err(|error| Failure::usage(format!("the request body is not valid JSON: {error}")))
 }
 
-/// What failed tasks make of the call: the first task's failure when every task failed,
-/// a partial failure otherwise.
-pub(crate) fn task_failure(first: Failure, failed: usize, tasks: usize) -> Failure {
-    if failed == tasks {
-        return first;
-    }
-    let partial = Failure::new(
-        FailureKind::PartialFailure,
-        format!(
-            "{failed} of {tasks} tasks failed; the first: {}",
-            first.message()
-        ),
-    );
-    match first.api_code() {
-        Some(code) => partial.with_api_code(code),
-        None => partial,
-    }
-}
-
 /// The tasks a task-post call queued: the id of each, and its tag when it has one.
 fn task_ids(response: &Response) -> Value {
     let queued = response.successful_tasks().filter_map(|task| {
@@ -264,113 +248,4 @@ fn task_ids(response: &Response) -> Value {
         Some(Value::Object(queued))
     });
     Value::Array(queued.collect())
-}
-
-/// The `result` of every task that did not fail, in one array.
-pub(crate) fn results(response: Response) -> Value {
-    let mut results = Vec::new();
-    for task in response.into_tasks().into_iter().filter(Task::is_success) {
-        match task.into_result() {
-            Value::Array(items) => results.extend(items),
-            Value::Null => {}
-            other => results.push(other),
-        }
-    }
-    Value::Array(results)
-}
-
-/// The summary line: status, tasks, items, actual cost in USD and time taken.
-///
-/// For example `20000 Ok. · 1 task · 100 items · 0.002 USD · 1.24 s`.
-struct Summary<'a> {
-    status_code: u32,
-    status_message: &'a str,
-    tasks: usize,
-    failed: usize,
-    /// The rows the results hold, as the row formats count them.
-    items: usize,
-    /// The actual cost in USD; `None` when the response reports none, as a trimmed one.
-    cost: Option<f64>,
-    elapsed: Duration,
-}
-
-impl<'a> Summary<'a> {
-    /// The summary of `response`, which took `elapsed`.
-    fn of(response: &'a Response, elapsed: Duration) -> Self {
-        Self {
-            status_code: response.status_code(),
-            status_message: response.status_message(),
-            tasks: response.tasks().len(),
-            failed: response.failed_tasks().count(),
-            items: items_in(response),
-            cost: response.total_cost(),
-            elapsed,
-        }
-    }
-}
-
-impl fmt::Display for Summary<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{} {} · {}",
-            self.status_code,
-            self.status_message,
-            counted(self.tasks, "task")
-        )?;
-        if self.failed > 0 {
-            write!(f, ", {} failed", self.failed)?;
-        }
-        write!(f, " · {} · ", counted(self.items, "item"))?;
-        match self.cost {
-            Some(usd) => write!(f, "{} USD", cost(usd))?,
-            None => f.write_str("no cost reported")?,
-        }
-        write!(f, " · {:.2} s", self.elapsed.as_secs_f64())
-    }
-}
-
-/// The rows the results of a response's successful tasks hold, as the row formats count
-/// them.
-pub(crate) fn items_in(response: &Response) -> usize {
-    response
-        .successful_tasks()
-        .filter_map(|task| task.result().as_array())
-        .flatten()
-        .map(output::rows_in)
-        .sum()
-}
-
-/// `count` and `noun`, plural unless the count is one: `1 task`, `0 items`.
-pub(crate) fn counted(count: usize, noun: &str) -> String {
-    if count == 1 {
-        format!("1 {noun}")
-    } else {
-        format!("{count} {noun}s")
-    }
-}
-
-/// A cost in USD with up to six decimals and no trailing zeros: `0.002`, `0`.
-pub(crate) fn cost(usd: f64) -> String {
-    let text = format!("{usd:.6}");
-    text.trim_end_matches('0').trim_end_matches('.').to_owned()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_cost_has_no_trailing_zeros() {
-        assert_eq!(cost(0.002), "0.002");
-        assert_eq!(cost(0.0), "0");
-        assert_eq!(cost(1.5), "1.5");
-        assert_eq!(cost(0.000_123_4), "0.000123");
-    }
-
-    #[test]
-    fn counts_are_singular_for_one() {
-        assert_eq!(counted(1, "task"), "1 task");
-        assert_eq!(counted(0, "item"), "0 items");
-    }
 }

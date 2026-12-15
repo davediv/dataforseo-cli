@@ -1,5 +1,6 @@
-//! What `dfs` takes from the environment it runs in: the variables it reads and the
-//! directory of its config file.
+//! What `dfs` takes from the environment it runs in: the variables it reads, the directory
+//! of its config file and that of its run ledger, and the settings only a test changes
+//! (the API's address, the retry policy and the poll interval).
 //!
 //! [`Env::from_process`] reads the real process once. A test builds its own [`Env`], so
 //! that it never depends on, or changes, the environment of whoever runs it.
@@ -8,6 +9,8 @@ use std::collections::HashMap;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+use dataforseo_client::RetryPolicy;
 
 /// The API login, used with [`PASSWORD_VAR`] in place of any profile.
 pub const LOGIN_VAR: &str = "DATAFORSEO_LOGIN";
@@ -24,8 +27,12 @@ pub const CONFIG_DIR_VAR: &str = "DATAFORSEO_CONFIG_DIR";
 /// The variables `dfs` reads. Nothing else is taken from the process's environment.
 const VARIABLES: [&str; 3] = [LOGIN_VAR, PASSWORD_VAR, PROFILE_VAR];
 
-/// The folder `dfs` keeps its files in, inside the platform's per-user config directory.
+/// The folder `dfs` keeps its files in, inside the platform's per-user config and state
+/// directories.
 const APP_DIR: &str = "dataforseo-cli";
+
+/// The run ledger's folder inside the app's state folder.
+const RUNS_DIR: &str = "runs";
 
 /// The environment of a run.
 ///
@@ -36,7 +43,7 @@ pub struct Env {
     config_dir: Option<PathBuf>,
     ledger_dir: Option<PathBuf>,
     base_url: Option<String>,
-    retry_delay: Option<Duration>,
+    retry_policy: Option<RetryPolicy>,
     poll_interval: Option<Duration>,
 }
 
@@ -46,8 +53,12 @@ impl Env {
     /// The config directory is [`CONFIG_DIR_VAR`] when it is set, and otherwise
     /// `dataforseo-cli` in the platform's per-user config directory: `$XDG_CONFIG_HOME` or
     /// `~/.config` on Linux, `~/Library/Application Support` on macOS, and the roaming
-    /// `AppData` folder on Windows. The run ledger is in the platform's per-user state
-    /// directory (see [`crate::ledger::default_dir`]).
+    /// `AppData` folder on Windows.
+    ///
+    /// The run ledger is `dataforseo-cli/runs` in the platform's per-user state directory,
+    /// which is `$XDG_STATE_HOME` or `~/.local/state` on Linux. macOS and Windows have no
+    /// state directory, so the local data directory stands in for it: `~/Library/Application
+    /// Support` on macOS and the local `AppData` folder on Windows.
     pub fn from_process() -> Self {
         let vars = VARIABLES
             .iter()
@@ -60,9 +71,11 @@ impl Env {
         Self {
             vars,
             config_dir,
-            ledger_dir: crate::ledger::default_dir(),
+            ledger_dir: dirs::state_dir()
+                .or_else(dirs::data_local_dir)
+                .map(|dir| dir.join(APP_DIR).join(RUNS_DIR)),
             base_url: None,
-            retry_delay: None,
+            retry_policy: None,
             poll_interval: None,
         }
     }
@@ -92,11 +105,11 @@ impl Env {
         self
     }
 
-    /// Waits this long before the first retry of a failed request, in place of the client's
-    /// one second, so that a test of a failure the client retries takes no time. Only a test
-    /// sets it: no variable of the process does.
-    pub fn with_retry_delay(mut self, delay: Duration) -> Self {
-        self.retry_delay = Some(delay);
+    /// Retries failed requests as this policy says, in place of the client's own, so that a
+    /// test of a failure the client retries takes no time. Only a test sets it: no variable
+    /// of the process does.
+    pub fn with_retry_policy(mut self, policy: RetryPolicy) -> Self {
+        self.retry_policy = Some(policy);
         self
     }
 
@@ -131,9 +144,9 @@ impl Env {
         self.base_url.as_deref()
     }
 
-    /// The wait before the first retry, when a test set one.
-    pub fn retry_delay(&self) -> Option<Duration> {
-        self.retry_delay
+    /// The retry policy that replaces the client's own, when a test set one.
+    pub fn retry_policy(&self) -> Option<RetryPolicy> {
+        self.retry_policy
     }
 
     /// The interval between polls for queued tasks, when a test set one.

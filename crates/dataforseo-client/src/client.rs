@@ -361,7 +361,7 @@ impl Client {
                 Ok(response) => return Ok(response),
                 Err(error) => error,
             };
-            if !error.is_retried_by_client() {
+            if !error.is_retried_by_client(method) {
                 return Err(error.after_attempts(attempts, false));
             }
             if attempts > self.retry_policy.max_retries() {

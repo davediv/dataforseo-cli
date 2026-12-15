@@ -9,13 +9,14 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
-use std::io::{ErrorKind, Write};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::env::{CONFIG_DIR_VAR, Env, PROFILE_VAR};
 use crate::failure::Failure;
+use crate::files::{create_private_dir, replace_private};
 use crate::shell::Shell;
 
 /// The file's name in the config directory.
@@ -203,11 +204,8 @@ impl ConfigFile {
         })
     }
 
-    /// Writes the file, creating its directory when needed.
-    ///
-    /// The new contents go to a file beside it that then replaces it, so a failed write
-    /// never leaves half a file. On Unix the file is readable by its owner only (mode 0600)
-    /// and a directory it creates is open to its owner only (mode 0700).
+    /// Writes the file in one step, creating its directory when needed (see
+    /// [`crate::files`]): only its owner can read it.
     pub fn save(&self, config: &Config) -> Result<(), Failure> {
         let text = toml::to_string_pretty(config).map_err(|error| {
             Failure::unexpected(format!("cannot write the config file: {error}"))
@@ -215,14 +213,8 @@ impl ConfigFile {
         let dir = self.path.parent().unwrap_or(Path::new("."));
         create_private_dir(dir)
             .map_err(|error| self.failure("cannot create the folder of", &error))?;
-        let staging = dir.join(format!(".{FILE_NAME}.{}.tmp", std::process::id()));
-        let written = write_private(&staging, text.as_bytes())
-            .and_then(|()| fs::rename(&staging, &self.path));
-        if let Err(error) = written {
-            let _ = fs::remove_file(&staging);
-            return Err(self.failure("cannot write", &error));
-        }
-        Ok(())
+        replace_private(&self.path, text.as_bytes())
+            .map_err(|error| self.failure("cannot write", &error))
     }
 
     fn failure(&self, what: &str, error: &std::io::Error) -> Failure {
@@ -253,33 +245,6 @@ impl ConfigFile {
     fn permission_warning(&self) -> Option<String> {
         None
     }
-}
-
-/// Creates a directory and its parents. On Unix a directory it creates is open to its
-/// owner only.
-pub(crate) fn create_private_dir(dir: &Path) -> std::io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(dir)
-}
-
-/// Writes a new file that, on Unix, only its owner can read or change.
-pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(path)?;
-    // A file left from an earlier attempt keeps its old mode: set it again.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    }
-    file.write_all(bytes)?;
-    file.sync_all()
 }
 
 #[cfg(test)]

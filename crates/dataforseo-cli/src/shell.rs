@@ -14,7 +14,7 @@ use anstream::AutoStream;
 use anstream::stream::{AsLockedWrite, RawStream};
 use anstyle::{AnsiColor, Style};
 use clap::builder::StyledStr;
-use dataforseo_client::{Client, ClientBuilder, Event, Host, RetryPolicy};
+use dataforseo_client::{Client, ClientBuilder, Event, Host};
 
 use crate::cli::GlobalOptions;
 use crate::env::Env;
@@ -259,10 +259,9 @@ impl Shell {
         self.reporter.warn(text);
     }
 
-    /// Prints a line for the reader on stderr, such as what a command did. See
-    /// [`Reporter::note`].
+    /// Prints a line for the reader on stderr, such as what a command did.
     pub fn note(&self, text: &str) {
-        self.reporter.note(text);
+        self.reporter.line(text);
     }
 
     /// The run ledger, opened (which prunes runs too old to collect). Fails when the
@@ -283,14 +282,26 @@ impl Shell {
         })
     }
 
-    /// Starts a client for these credentials, for the sandbox host with `--sandbox`. With
-    /// `--verbose` it logs every request and its timing to stderr, each retry included; the
-    /// log never holds the credentials.
+    /// Starts a client for these credentials, for the sandbox host with `--sandbox`. See
+    /// [`Shell::client_for`].
+    pub fn client(&self, login: impl Into<String>, password: impl Into<String>) -> ClientBuilder {
+        self.client_for(self.options.sandbox, login, password)
+    }
+
+    /// Starts a client for these credentials, for the sandbox host when `sandbox` says so
+    /// and the production host otherwise. With `--verbose` it logs every request and its
+    /// timing to stderr, each retry included; the log never holds the credentials.
     ///
     /// The client paces itself under the API's rate limits and retries a failure a retry
-    /// may fix, three times, as [`RetryPolicy::default`] says.
-    pub fn client(&self, login: impl Into<String>, password: impl Into<String>) -> ClientBuilder {
-        let host = if self.options.sandbox {
+    /// may fix, three times, as
+    /// [`RetryPolicy::default`](dataforseo_client::RetryPolicy::default) says.
+    pub fn client_for(
+        &self,
+        sandbox: bool,
+        login: impl Into<String>,
+        password: impl Into<String>,
+    ) -> ClientBuilder {
+        let host = if sandbox {
             Host::Sandbox
         } else {
             Host::Production
@@ -299,9 +310,8 @@ impl Shell {
         if let Some(url) = self.env.base_url() {
             builder = builder.base_url(url);
         }
-        if let Some(delay) = self.env.retry_delay() {
-            let retries = RetryPolicy::default().max_retries();
-            builder = builder.retry_policy(RetryPolicy::new(retries, delay));
+        if let Some(policy) = self.env.retry_policy() {
+            builder = builder.retry_policy(policy);
         }
         if !self.options.verbose {
             return builder;
@@ -354,11 +364,6 @@ impl Reporter {
             let style = self.style(ERROR_STYLE);
             self.line(&format!("{style}error:{style:#} {failure}"));
         }
-    }
-
-    /// Prints a line for the reader, such as what a command did or is doing.
-    pub fn note(&self, text: &str) {
-        self.line(text);
     }
 
     /// Prints a warning: something the reader should know, that does not stop the command.

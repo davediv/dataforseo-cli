@@ -5,7 +5,7 @@ mod support;
 
 use std::time::{Duration, SystemTime};
 
-use dataforseo_cli::ledger::{Ledger, Run, RunStatus, TaskRecord, TaskStatus};
+use dataforseo_cli::ledger::{Ledger, NewRun, Run, RunStatus, TaskRecord, TaskStatus};
 use serde_json::json;
 use support::{
     Dfs, RESULT_AI, RESULT_FULL, TASK_ID, TASK_POST, WAIT, block_on, ok, printed_result, queued,
@@ -20,10 +20,6 @@ const RESULTS: &str = "serp/google/organic/task_get/advanced/{id}";
 const OTHER_ID: &str = "12191545-1535-0216-0000-46b7d9f7e8f1";
 const OTHER_AI: &str =
     "/v3/serp/google/organic/task_get/advanced/12191545-1535-0216-0000-46b7d9f7e8f1.ai";
-
-fn dfs(server: &MockServer) -> Dfs {
-    Dfs::new().signed_in_by_env().server(server)
-}
 
 /// Answers every request to `at` with `answer` from now on.
 fn answer(server: &MockServer, at: &str, answer: ResponseTemplate) {
@@ -40,14 +36,21 @@ fn reset(server: &MockServer) {
     block_on(server.reset());
 }
 
+/// A new run of [`TASK_POST`] over these inputs, collecting from [`RESULTS`].
+fn new_run(inputs: Vec<serde_json::Value>) -> NewRun {
+    NewRun {
+        endpoint: TASK_POST.to_owned(),
+        results: RESULTS.to_owned(),
+        inputs,
+        ..NewRun::default()
+    }
+}
+
 /// Records a run waiting for tasks with these ids, one input each.
 fn recorded(dfs: &Dfs, ids: &[&str]) -> Run {
     let ledger = Ledger::open(dfs.ledger_dir()).expect("the ledger opens");
     let inputs = ids.iter().map(|id| json!({"keyword": id})).collect();
-    let mut run = ledger
-        .create(TASK_POST, inputs, None)
-        .expect("the run is created");
-    run.results = RESULTS.to_owned();
+    let mut run = ledger.create(new_run(inputs)).expect("the run is created");
     run.tasks = ids
         .iter()
         .enumerate()
@@ -71,7 +74,7 @@ fn run_of(dfs: &Dfs, id: &str) -> Run {
 #[test]
 fn a_run_stopped_at_the_wait_limit_is_resumed_without_posting_again() {
     let server = task_server(RESULT_AI, 0, queued(40602), queued(40602));
-    let dfs = dfs(&server);
+    let dfs = Dfs::signed_in_at(&server);
     let waited = dfs.run(&[&WAIT[..], &["--wait-limit", "1"]].concat());
     assert_eq!(waited.code, 6, "{}", waited.stderr);
     let id = dfs.runs()[0].id.clone();
@@ -92,7 +95,7 @@ fn a_run_stopped_at_the_wait_limit_is_resumed_without_posting_again() {
 #[test]
 fn resuming_a_complete_run_fetches_its_whole_output_again() {
     let server = ready_after_two_polls();
-    let dfs = dfs(&server);
+    let dfs = Dfs::signed_in_at(&server);
     let first = dfs.run_ok(&WAIT);
     let id = dfs.runs()[0].id.clone();
 
@@ -113,7 +116,7 @@ fn resuming_a_complete_run_fetches_its_whole_output_again() {
 fn resuming_with_tasks_still_queued_prints_the_ready_ones_and_exits_6() {
     let server = task_server(RESULT_AI, 0, queued(40602), ready());
     answer(&server, OTHER_AI, queued(40602));
-    let dfs = dfs(&server);
+    let dfs = Dfs::signed_in_at(&server);
     let body = r#"[{"keyword": "rust cli"}, {"keyword": "clap"}]"#;
     let waited = dfs.run(&[
         "api",
@@ -133,7 +136,7 @@ fn resuming_with_tasks_still_queued_prints_the_ready_ones_and_exits_6() {
 
     assert_eq!(ran.code, 6, "{}", ran.stderr);
     assert_eq!(ran.json(), printed_result(), "the ready task's result");
-    let error = support::json_error(ran.stderr.lines().last().unwrap_or_default());
+    let error = ran.last_error();
     assert_eq!(error["kind"], "wait_limit");
     assert!(
         error["hint"]
@@ -162,13 +165,13 @@ fn a_run_whose_results_expired_is_marked_expired_and_resume_exits_4() {
         "status_message": "Results Expired.",
     }));
     let server = support::server_with(expired);
-    let dfs = dfs(&server);
+    let dfs = Dfs::signed_in_at(&server);
     let run = recorded(&dfs, &[TASK_ID]);
 
     let ran = dfs.run(&["runs", "resume", &run.id]);
 
     assert_eq!(ran.code, 4, "{}", ran.stderr);
-    let error = support::json_error(ran.stderr.lines().last().unwrap_or_default());
+    let error = ran.last_error();
     assert_eq!(error["api_code"], 40403);
     assert!(
         error["message"].as_str().unwrap().contains("expired"),
@@ -196,7 +199,7 @@ fn fields_jq_format_and_full_shape_what_resume_prints() {
             json!([{"keyword": "full", "items": [{"url": "https://a.example/"}]}]),
         )])),
     );
-    let dfs = dfs(&server);
+    let dfs = Dfs::signed_in_at(&server);
     let id = recorded(&dfs, &[TASK_ID]).id;
 
     let fields = dfs.run_ok(&["runs", "resume", &id, "--fields", "rank_absolute"]);
@@ -221,6 +224,27 @@ fn fields_jq_format_and_full_shape_what_resume_prints() {
     assert_eq!(paths.last().map(String::as_str), Some(RESULT_FULL));
 }
 
+#[test]
+fn a_run_whose_post_got_no_reply_is_left_as_it_is() {
+    let server = block_on(MockServer::start());
+    let dfs = Dfs::signed_in_at(&server);
+    let ledger = Ledger::open(dfs.ledger_dir()).unwrap();
+    let run = ledger
+        .create(new_run(vec![json!({"keyword": "a"})]))
+        .unwrap();
+
+    let ran = dfs.run(&["runs", "resume", &run.id]);
+
+    assert_eq!(ran.code, 2, "{}", ran.stderr);
+    let error = ran.error();
+    assert!(
+        error["hint"].as_str().unwrap().contains(&run.tag),
+        "{error}"
+    );
+    assert_eq!(run_of(&dfs, &run.id).status, RunStatus::Posting);
+    assert!(requests(&server).is_empty());
+}
+
 // --------------------------------------------------------------- list, show
 
 #[test]
@@ -230,14 +254,12 @@ fn runs_are_listed_newest_first_as_json_when_piped() {
     let now = SystemTime::now();
     let older = ledger
         .create_at(
-            TASK_POST,
-            vec![json!({"keyword": "a"})],
-            None,
+            new_run(vec![json!({"keyword": "a"})]),
             now - Duration::from_secs(3600),
         )
         .unwrap();
     let mut newer = ledger
-        .create_at(TASK_POST, vec![json!({"keyword": "b"})], None, now)
+        .create_at(new_run(vec![json!({"keyword": "b"})]), now)
         .unwrap();
     newer.tasks = vec![TaskRecord::queued(TASK_ID, [0])];
     newer.cost = 0.0006;
@@ -252,11 +274,18 @@ fn runs_are_listed_newest_first_as_json_when_piped() {
     assert_eq!(rows[1]["id"], older.id.as_str());
     assert_eq!(
         rows[0].as_object().unwrap().keys().collect::<Vec<_>>(),
-        ["id", "endpoint", "status", "tasks", "cost", "started_at"]
+        [
+            "id",
+            "endpoint",
+            "status",
+            "task_count",
+            "cost",
+            "started_at"
+        ]
     );
     assert_eq!(rows[0]["endpoint"], TASK_POST);
     assert_eq!(rows[0]["status"], "waiting");
-    assert_eq!(rows[0]["tasks"], 1);
+    assert_eq!(rows[0]["task_count"], 1);
     assert_eq!(rows[0]["cost"], 0.0006);
     let started = rows[0]["started_at"].as_str().unwrap();
     assert!(started.ends_with('Z') && started.len() == 20, "{started}");
@@ -310,7 +339,7 @@ fn show_prints_a_runs_whole_record() {
 #[test]
 fn an_unknown_run_is_a_usage_error() {
     let server = ready_after_two_polls();
-    let dfs = dfs(&server);
+    let dfs = Dfs::signed_in_at(&server);
 
     for arguments in [
         ["runs", "show", "nosuchrun"],
@@ -337,14 +366,14 @@ fn prune_removes_the_runs_older_than_the_age_given() {
     let ledger = Ledger::open(dfs.ledger_dir()).unwrap();
     let ten_days = Duration::from_secs(10 * 24 * 60 * 60);
     let old = ledger
-        .create_at(TASK_POST, Vec::new(), None, SystemTime::now() - ten_days)
+        .create_at(new_run(Vec::new()), SystemTime::now() - ten_days)
         .unwrap();
-    let new = ledger.create(TASK_POST, Vec::new(), None).unwrap();
+    let new = ledger.create(new_run(Vec::new())).unwrap();
 
     let pruned = dfs.run_ok(&["runs", "prune", "--older-than", "7d"]);
 
     assert_eq!(pruned.json(), json!([old.id]));
-    assert_eq!(pruned.stderr, "removed 1 run\n");
+    assert_eq!(pruned.stderr, "Removed 1 run.\n");
     let left: Vec<String> = dfs.runs().into_iter().map(|run| run.id).collect();
     assert_eq!(left, [new.id]);
     let without_age = dfs.run(&["runs", "prune"]);

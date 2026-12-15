@@ -15,10 +15,6 @@ use support::{
 };
 use wiremock::{MockServer, Request, Respond, ResponseTemplate};
 
-fn dfs(server: &MockServer) -> Dfs {
-    Dfs::new().signed_in_by_env().server(server)
-}
-
 /// The JSON body of the one task post `server` received.
 fn posted_body(server: &MockServer) -> Value {
     let posts = requests_by(server, "POST");
@@ -32,7 +28,7 @@ fn posted_body(server: &MockServer) -> Value {
 fn the_task_is_posted_once_polled_and_its_result_printed() {
     let server = ready_after_two_polls();
 
-    let ran = dfs(&server).run(&WAIT);
+    let ran = Dfs::signed_in_at(&server).run(&WAIT);
 
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     assert_eq!(ran.json(), printed_result());
@@ -115,7 +111,7 @@ fn the_run_is_recorded_and_its_id_printed_before_the_first_poll() {
 #[test]
 fn every_task_is_tagged_with_the_run_id() {
     let server = ready_after_two_polls();
-    let dfs = dfs(&server);
+    let dfs = Dfs::signed_in_at(&server);
 
     dfs.run_ok(&WAIT);
 
@@ -128,7 +124,7 @@ fn every_task_is_tagged_with_the_run_id() {
 #[test]
 fn a_tag_the_caller_gave_is_sent_unchanged() {
     let server = ready_after_two_polls();
-    let dfs = dfs(&server);
+    let dfs = Dfs::signed_in_at(&server);
 
     dfs.run_ok(&[&WAIT[..], &["tag=my-batch"]].concat());
 
@@ -143,7 +139,7 @@ fn the_still_queued_codes_mean_keep_waiting() {
     for code in [40601, 40602] {
         let server = task_server(RESULT_AI, 3, queued(code), ready());
 
-        let ran = dfs(&server).run(&WAIT);
+        let ran = Dfs::signed_in_at(&server).run(&WAIT);
 
         assert_eq!(ran.code, 0, "{code}: {}", ran.stderr);
         assert_eq!(ran.json(), printed_result());
@@ -164,7 +160,7 @@ fn the_complete_result_is_requested_with_full() {
         envelope(20000, "Ok.", json!([{"keyword": "rust cli", "items": []}])),
     );
 
-    let ran = dfs(&server).run(&[&WAIT[..], &["--full"]].concat());
+    let ran = Dfs::signed_in_at(&server).run(&[&WAIT[..], &["--full"]].concat());
 
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     assert_eq!(ran.json(), json!([{"keyword": "rust cli", "items": []}]));
@@ -174,9 +170,109 @@ fn the_complete_result_is_requested_with_full() {
 }
 
 #[test]
+fn a_task_the_api_rejects_fails_and_a_temporary_error_is_left_to_resume() {
+    let envelope =
+        |code: u32, message: &str| ok(support::tasks(&[(code, message, 0.0, Value::Null)]));
+
+    // The task failed for good: it is recorded as failed, and its failure is the run's.
+    let server = task_server(
+        RESULT_FULL,
+        0,
+        queued(40602),
+        envelope(40501, "Invalid Field."),
+    );
+    let dfs = Dfs::signed_in_at(&server);
+    let ran = dfs.run(&[&WAIT[..], &["--full"]].concat());
+    assert_eq!(ran.code, 4, "{}", ran.stderr);
+    assert_eq!(ran.last_error()["api_code"], 40501);
+    assert_eq!(dfs.runs()[0].tasks[0].status, TaskStatus::Failed);
+
+    // The task's execution failed: asking for its result again gives the same answer, so it
+    // is asked for once.
+    let execution_failed = ok(
+        json!({"id": TASK_ID, "status_code": 40103, "status_message": "Task Execution Failed."}),
+    );
+    let server = task_server(RESULT_AI, 0, queued(40602), execution_failed);
+    let dfs = Dfs::signed_in_at(&server);
+    let ran = dfs.run(&WAIT);
+    assert_eq!(ran.code, 4, "{}", ran.stderr);
+    assert_eq!(requests_by(&server, "GET").len(), 1);
+    assert_eq!(dfs.runs()[0].tasks[0].status, TaskStatus::Failed);
+
+    // The API could not answer for now, whatever the shape of its answer: the task stays
+    // queued, and the run can be resumed.
+    for (result, answer) in [
+        (RESULT_FULL, envelope(50000, "Internal Error.")),
+        (
+            RESULT_AI,
+            ok(json!({"id": TASK_ID, "status_code": 50000, "status_message": "Internal Error."})),
+        ),
+    ] {
+        let server = task_server(result, 0, queued(40602), answer);
+        let dfs = Dfs::signed_in_at(&server);
+        let full = result == RESULT_FULL;
+        let ran = dfs.run(&[&WAIT[..], if full { &["--full"] } else { &[] }].concat());
+
+        assert_ne!(ran.code, 0, "{}", ran.stderr);
+        let error = ran.last_error();
+        assert_eq!(
+            (error["api_code"].clone(), error["retryable"].clone()),
+            (json!(50000), json!(true))
+        );
+        assert!(
+            error["hint"].as_str().unwrap().contains("dfs runs resume"),
+            "{error}"
+        );
+        assert_eq!(
+            dfs.runs()[0].tasks[0].status,
+            TaskStatus::Queued,
+            "{result}"
+        );
+    }
+}
+
+#[test]
+fn a_refusal_of_the_account_leaves_the_tasks_to_a_resume_under_the_same_profile() {
+    let refused = ok(json!({
+        "id": TASK_ID,
+        "status_code": 40207,
+        "status_message": "Access denied. Your IP is not whitelisted.",
+    }));
+    let server = task_server(RESULT_AI, 0, queued(40602), refused);
+    let dfs = Dfs::new().server(&server).var("DATAFORSEO_PROFILE", "work");
+    dfs.write_config(support::TWO_PROFILES);
+
+    let ran = dfs.run(&WAIT);
+
+    assert_eq!(ran.code, 4, "{}", ran.stderr);
+    let error = ran.last_error();
+    assert_eq!(error["api_code"], 40207);
+    let id = &dfs.runs()[0].id;
+    let resume = format!("`dfs runs resume {id} --profile work`");
+    assert!(error["hint"].as_str().unwrap().contains(&resume), "{error}");
+    assert_eq!(dfs.runs()[0].tasks[0].status, TaskStatus::Queued);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_config_file_others_can_read_is_warned_about_once() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let server = ready_after_two_polls();
+    let dfs = Dfs::new().server(&server);
+    dfs.write_config(support::TWO_PROFILES);
+    std::fs::set_permissions(dfs.config_path(), std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let ran = dfs.run(&WAIT);
+
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(ran.stderr.matches("chmod 600").count(), 1, "{}", ran.stderr);
+}
+
+#[test]
 fn a_task_never_ready_stops_at_the_wait_limit_with_exit_6() {
     let server = task_server(RESULT_AI, 0, queued(40602), queued(40602));
-    let dfs = dfs(&server);
+    let dfs = Dfs::signed_in_at(&server);
     let started = Instant::now();
 
     let ran = dfs.run(&[&WAIT[..], &["--wait-limit", "2"]].concat());
@@ -193,7 +289,7 @@ fn a_task_never_ready_stops_at_the_wait_limit_with_exit_6() {
     assert_eq!(runs[0].status, RunStatus::Waiting);
     assert_eq!(runs[0].tasks[0].status, TaskStatus::Queued);
     assert_eq!(runs[0].tasks[0].status_code, Some(40602));
-    let error = support::json_error(ran.stderr.lines().last().unwrap_or_default());
+    let error = ran.last_error();
     assert_eq!(error["kind"], "wait_limit");
     assert!(
         error["message"].as_str().unwrap().contains(id.as_str()),
@@ -211,7 +307,7 @@ fn a_task_never_ready_stops_at_the_wait_limit_with_exit_6() {
 #[test]
 fn the_wait_limit_is_the_flags_else_the_configs() {
     let server = task_server(RESULT_AI, 0, queued(40602), queued(40602));
-    let dfs = dfs(&server);
+    let dfs = Dfs::signed_in_at(&server);
     dfs.write_config("wait_limit = 1\n");
 
     let configured = dfs.run(&WAIT);
@@ -219,7 +315,7 @@ fn the_wait_limit_is_the_flags_else_the_configs() {
 
     assert_eq!((configured.code, flagged.code), (6, 6));
     let limit = |ran: &support::Ran| {
-        let error = support::json_error(ran.stderr.lines().last().unwrap_or_default());
+        let error = ran.last_error();
         error["message"].as_str().unwrap().to_owned()
     };
     assert!(
@@ -237,7 +333,7 @@ fn the_wait_limit_is_the_flags_else_the_configs() {
 #[test]
 fn the_ledger_never_holds_a_result() {
     let server = ready_after_two_polls();
-    let dfs = dfs(&server);
+    let dfs = Dfs::signed_in_at(&server);
 
     dfs.run_ok(&WAIT);
 
@@ -257,7 +353,7 @@ fn the_ledger_never_holds_a_result() {
 #[test]
 fn without_wait_a_task_post_prints_its_task_ids_and_returns() {
     let server = task_server(RESULT_AI, 0, queued(40602), ready());
-    let dfs = dfs(&server);
+    let dfs = Dfs::signed_in_at(&server);
 
     let ran = dfs.run(&WAIT[..5]);
 
@@ -290,7 +386,7 @@ fn wait_runs_only_on_a_task_post_endpoint() {
         &["api", TASK_POST, "keyword=x", "--wait", "--wait-limit", "0"],
         &["api", TASK_POST, "keyword=x", "--wait", "--result", "fancy"],
     ] {
-        let ran = dfs(&server).run(arguments);
+        let ran = Dfs::signed_in_at(&server).run(arguments);
         assert_eq!(ran.code, 2, "{arguments:?}: {}", ran.stderr);
     }
     assert!(requests(&server).is_empty(), "nothing is sent");
@@ -305,7 +401,7 @@ fn a_rejected_post_leaves_no_run() {
         Value::Null,
     )]));
     let server = support::server_with(rejected);
-    let dfs = dfs(&server);
+    let dfs = Dfs::signed_in_at(&server);
 
     let ran = dfs.run(&WAIT);
 

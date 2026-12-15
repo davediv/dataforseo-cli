@@ -993,7 +993,7 @@ async fn a_trimmed_response_is_retried_on_its_status_like_any_other() {
     };
     let path = format!("{LIVE}.ai");
 
-    let server = server_failing(1, trimmed(50402, "Try again.")).await;
+    let server = server_failing(1, trimmed(50303, "Update in progress.")).await;
     client(&server)
         .get(&path)
         .await

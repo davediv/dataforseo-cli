@@ -18,7 +18,7 @@ use dataforseo_cli::shell::{Io, Shell};
 use dataforseo_client::{Client, ErrorKind};
 use serde_json::{Value, json};
 use support::{
-    ACCOUNT_PATH, AUTH_TOKEN, Capture, LIVE, LIVE_PATH, LOGIN, PASSWORD, Panicking, RETRY_DELAY,
+    ACCOUNT_PATH, AUTH_TOKEN, Capture, LIVE, LIVE_PATH, LOGIN, PASSWORD, Panicking, fast_retries,
     json_error, ok, serving, status_envelope, unauthorized,
 };
 use wiremock::matchers::{method, path};
@@ -75,15 +75,14 @@ struct Output {
 }
 
 impl Output {
-    /// The run's streams. A failed request is retried as often as `dfs` retries it,
-    /// [`RETRY_DELAY`] apart.
+    /// The run's streams. A failed request is retried as [`fast_retries`] says.
     fn io(&self, terminals: Terminals, no_color: bool) -> Io {
         Io {
             stdin_is_terminal: terminals.stdin,
             stdout_is_terminal: terminals.stdout,
             stderr_is_terminal: terminals.stderr,
             no_color,
-            env: Env::default().with_retry_delay(RETRY_DELAY),
+            env: Env::default().with_retry_policy(fast_retries()),
             ..Io::new(self.stdout.clone(), self.stderr.clone())
         }
     }

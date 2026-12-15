@@ -14,14 +14,12 @@ use std::time::{Duration, Instant};
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 
-use crate::commands::api::counted;
-use crate::credentials;
 use crate::failure::Failure;
-use crate::ledger::{Ledger, Run, RunStatus};
-use crate::output::{self, RowFormat};
+use crate::ledger::{Ledger, Run};
+use crate::output::{self, RowFormat, counted};
 use crate::shape::{Shape, ShapeArgs};
 use crate::shell::Shell;
-use crate::workflow::{self, Collector, Options, Report};
+use crate::workflow::{self, Options};
 
 /// What `dfs runs` does.
 #[derive(Debug, Subcommand)]
@@ -99,8 +97,8 @@ fn row(run: &Run) -> Value {
     json!({
         "id": run.id,
         "endpoint": run.endpoint,
-        "status": run.status.name(),
-        "tasks": run.tasks.len(),
+        "status": run.status,
+        "task_count": run.tasks.len(),
         "cost": run.cost,
         "started_at": timestamp(run.started_at),
     })
@@ -121,42 +119,19 @@ fn resume(shell: &mut Shell, args: ResumeArgs) -> Result<(), Failure> {
     let started = Instant::now();
     let shape = Shape::new(&args.shape)?;
     let ledger = shell.ledger()?;
-    let mut run = find(&ledger, &args.id)?;
-    if run.status == RunStatus::Expired {
-        return Err(workflow::expired_failure(&run.id));
-    }
-    if run.results.is_empty() {
-        return Err(Failure::unexpected(format!(
-            "run {} records no endpoint to collect its results from",
-            run.id
-        )));
-    }
-    let limit = workflow::wait_limit(shell, args.wait_limit)?;
-    let client = credentials::client_for(shell, run.sandbox)?;
-    let collector = Collector {
-        client: &client,
-        ledger: &ledger,
-        options: Options {
-            raw: args.raw,
-            full: args.full,
-            wait_limit: args.wait_limit,
-        },
-        poll: workflow::poll_interval(shell),
+    let run = find(&ledger, &args.id)?;
+    let options = Options {
+        raw: args.raw,
+        full: args.full,
+        wait_limit: args.wait_limit,
     };
-    let deadline = tokio::time::Instant::from_std(started + limit);
-    let collection = shell.block_on(collector.collect(&mut run, deadline, false))??;
-    let report = Report {
-        limit,
-        elapsed: started.elapsed(),
-        resume: workflow::resume_command(shell, &run.id),
-    };
-    workflow::finish(shell, &shape, &run, collection, &report)
+    workflow::resume(shell, &shape, &ledger, run, options, started)
 }
 
 /// Deletes the runs started at least `older_than` ago, and prints their ids.
 fn prune(shell: &mut Shell, older_than: Duration) -> Result<(), Failure> {
     let removed = shell.ledger()?.prune(older_than)?;
-    shell.note(&format!("removed {}", counted(removed.len(), "run")));
+    shell.note(&format!("Removed {}.", counted(removed.len(), "run")));
     let readable = || removed.iter().map(|id| format!("{id}\n")).collect();
     output::print(shell, readable, || json!(removed))
 }
@@ -177,16 +152,15 @@ fn parse_age(text: &str) -> Result<Duration, String> {
         Some(at) => text.split_at(at),
         None => (text, "d"),
     };
+    let invalid = || format!("{text:?} is not an age such as 7d, 12h, 30m or 7");
     let seconds_per = match unit {
         "d" => 24 * 60 * 60,
         "h" => 60 * 60,
         "m" => 60,
         "s" => 1,
-        _ => return Err(format!("{text:?} is not an age such as 7d, 12h, 30m or 7")),
+        _ => return Err(invalid()),
     };
-    let number: u64 = number
-        .parse()
-        .map_err(|_| format!("{text:?} is not an age such as 7d, 12h, 30m or 7"))?;
+    let number: u64 = number.parse().map_err(|_| invalid())?;
     Ok(Duration::from_secs(number.saturating_mul(seconds_per)))
 }
 

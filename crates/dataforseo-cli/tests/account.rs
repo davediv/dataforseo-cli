@@ -11,7 +11,7 @@ use support::{
 #[test]
 fn account_asks_the_account_endpoint_and_prints_the_balance_and_limits_as_json() {
     let server = server_with(ok(envelope(user_data())));
-    let dfs = Dfs::new().signed_in_by_env().server(&server);
+    let dfs = Dfs::signed_in_at(&server);
 
     let ran = dfs.run(&["account"]);
 
@@ -34,7 +34,7 @@ fn account_asks_the_account_endpoint_and_prints_the_balance_and_limits_as_json()
 #[test]
 fn on_a_terminal_account_prints_one_readable_line_per_value() {
     let server = server_with(ok(envelope(user_data())));
-    let dfs = Dfs::new().signed_in_by_env().server(&server).on_terminal();
+    let dfs = Dfs::signed_in_at(&server).on_terminal();
 
     let ran = dfs.run(&["account"]);
 
@@ -85,7 +85,7 @@ fn without_credentials_account_exits_3_and_sends_nothing() {
 #[test]
 fn credentials_the_api_rejects_exit_3() {
     let server = server_with(unauthorized());
-    let dfs = Dfs::new().signed_in_by_env().server(&server);
+    let dfs = Dfs::signed_in_at(&server);
 
     let ran = dfs.run(&["account"]);
 
@@ -96,7 +96,7 @@ fn credentials_the_api_rejects_exit_3() {
 #[test]
 fn an_answer_without_account_data_is_an_unexpected_failure() {
     let server = server_with(ok(envelope(json!([]))));
-    let dfs = Dfs::new().signed_in_by_env().server(&server);
+    let dfs = Dfs::signed_in_at(&server);
 
     let ran = dfs.run(&["account"]);
 

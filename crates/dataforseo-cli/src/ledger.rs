@@ -10,13 +10,11 @@
 //! days ([`RETENTION`]) is deleted each time the ledger is opened: nothing could be
 //! collected for it any more.
 //!
-//! Each run is one plain JSON file, `<run id>.json`, in the ledger's directory
-//! ([`default_dir`]). There is no database. A record is never written in place: its new
-//! version goes to a file beside it, is synced to disk, and then replaces the record in one
-//! step, so a process killed halfway through a write leaves the previous version whole. On
-//! Unix the directory is open to its owner only (mode 0700) and each record readable by its
-//! owner only (mode 0600), because inputs can be private. A value this version does not
-//! know is kept as it is when the record is written again.
+//! Each run is one plain JSON file, `<run id>.json`, in the ledger's directory (see
+//! [`crate::env::Env::from_process`]). There is no database. A record is never written in
+//! place, so a process killed halfway through a write leaves the previous version whole,
+//! and only its owner can read it, because inputs can be private (see [`crate::files`]). A
+//! value this version does not know is kept as it is when the record is written again.
 
 use std::collections::hash_map::RandomState;
 use std::fs;
@@ -29,23 +27,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::config::{create_private_dir, write_private};
 use crate::failure::Failure;
+use crate::files::{create_private_dir, is_staging, private_options, replace_private};
 
 /// How long a run is kept: as long as the API keeps the results of its tasks.
 pub const RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
-/// The folder `dfs` keeps its files in, inside the platform's per-user state directory.
-const APP_DIR: &str = "dataforseo-cli";
-
-/// The ledger's folder inside it.
-const RUNS_DIR: &str = "runs";
-
 /// The end of a record's file name, after the run id.
 const RECORD_SUFFIX: &str = ".json";
-
-/// The end of the name of a new version that has not replaced its record yet.
-const STAGING_SUFFIX: &str = ".tmp";
 
 /// How old a new version must be before pruning deletes it. A write takes milliseconds, so
 /// one this old was left by a process that was killed before it could finish.
@@ -63,19 +52,19 @@ const MAX_ID_LEN: usize = 64;
 /// Run ids made by this process, so that two made in the same instant still differ.
 static IDS_MADE: AtomicU64 = AtomicU64::new(0);
 
-/// Writes made by this process, so that each has a staging file of its own.
-static WRITES_MADE: AtomicU64 = AtomicU64::new(0);
-
-/// The ledger's directory: `dataforseo-cli/runs` in the platform's per-user state
-/// directory, which is `$XDG_STATE_HOME` or `~/.local/state` on Linux.
-///
-/// macOS and Windows have no state directory, so the local data directory stands in for
-/// it: `~/Library/Application Support` on macOS and the local `AppData` folder on Windows.
-/// `None` when the platform has neither.
-pub fn default_dir() -> Option<PathBuf> {
-    dirs::state_dir()
-        .or_else(dirs::data_local_dir)
-        .map(|dir| dir.join(APP_DIR).join(RUNS_DIR))
+/// What a new run is: the endpoints it goes through, the host, and what it was asked to do.
+#[derive(Debug, Clone, Default)]
+pub struct NewRun {
+    /// The API path the run posts its tasks to. See [`Run::endpoint`].
+    pub endpoint: String,
+    /// The task-result endpoint the run collects from. See [`Run::results`].
+    pub results: String,
+    /// Whether the run's tasks go to the sandbox.
+    pub sandbox: bool,
+    /// What the run was asked to do. See [`Run::inputs`].
+    pub inputs: Vec<Value>,
+    /// The tag of the run's tasks; the run id when `None` or empty.
+    pub tag: Option<String>,
 }
 
 /// One run as the ledger records it.
@@ -130,7 +119,8 @@ pub enum RunStatus {
     Posting,
     /// Every input is posted, and the run waits for its tasks.
     Waiting,
-    /// Some tasks are collected and others are not ready yet: the wait limit stopped it.
+    /// Some tasks are collected and others are not yet: the wait limit, or a failure such as
+    /// a network failure, stopped it.
     PartlyCollected,
     /// Every task is collected or failed.
     Complete,
@@ -138,20 +128,6 @@ pub enum RunStatus {
     StoppedAtCostCap,
     /// The API no longer holds its results.
     Expired,
-}
-
-impl RunStatus {
-    /// The status as the record writes it, such as `partly_collected`.
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Posting => "posting",
-            Self::Waiting => "waiting",
-            Self::PartlyCollected => "partly_collected",
-            Self::Complete => "complete",
-            Self::StoppedAtCostCap => "stopped_at_cost_cap",
-            Self::Expired => "expired",
-        }
-    }
 }
 
 /// One task the API accepted for a run.
@@ -193,18 +169,6 @@ pub enum TaskStatus {
     Collected,
     /// The API ended it with an error.
     Failed,
-}
-
-impl TaskStatus {
-    /// The status as the record writes it, such as `collected`.
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Queued => "queued",
-            Self::Ready => "ready",
-            Self::Collected => "collected",
-            Self::Failed => "failed",
-        }
-    }
 }
 
 impl Run {
@@ -276,47 +240,30 @@ impl Ledger {
         Ok(ledger)
     }
 
-    /// The ledger's directory.
-    pub fn dir(&self) -> &Path {
-        &self.dir
-    }
-
-    /// Records a new run of this endpoint over these inputs, and returns it: with a new id,
-    /// status [`RunStatus::Posting`], no tasks, no cost, and started now.
-    ///
-    /// Its tag is `tag`, or the run id when `tag` is `None` or empty.
-    pub fn create(
-        &self,
-        endpoint: impl Into<String>,
-        inputs: Vec<Value>,
-        tag: Option<String>,
-    ) -> Result<Run, Failure> {
-        self.create_at(endpoint, inputs, tag, SystemTime::now())
+    /// Records a new run, and returns it: with a new id, status [`RunStatus::Posting`], no
+    /// tasks, no cost, and started now.
+    pub fn create(&self, new: NewRun) -> Result<Run, Failure> {
+        self.create_at(new, SystemTime::now())
     }
 
     /// [`Ledger::create`], with the time taken to be `now`.
-    pub fn create_at(
-        &self,
-        endpoint: impl Into<String>,
-        inputs: Vec<Value>,
-        tag: Option<String>,
-        now: SystemTime,
-    ) -> Result<Run, Failure> {
+    pub fn create_at(&self, new: NewRun, now: SystemTime) -> Result<Run, Failure> {
         let id = self.reserve_id(now)?;
         let started_at = unix_seconds(now);
         let run = Run {
-            tag: tag
+            tag: new
+                .tag
                 .filter(|tag| !tag.is_empty())
                 .unwrap_or_else(|| id.clone()),
             id,
-            endpoint: endpoint.into(),
-            results: String::new(),
-            sandbox: false,
+            endpoint: new.endpoint,
+            results: new.results,
+            sandbox: new.sandbox,
             status: RunStatus::Posting,
             cost: 0.0,
             started_at,
             updated_at: started_at,
-            inputs,
+            inputs: new.inputs,
             tasks: Vec::new(),
             other: Map::new(),
         };
@@ -409,10 +356,7 @@ impl Ledger {
         for entry in self.entries()? {
             match entry {
                 Entry::Record { id, path } => {
-                    let started_at = match read_record(&path) {
-                        Ok(run) => Some(run.started_at),
-                        Err(_) => modified_at(&path),
-                    };
+                    let started_at = read_started_at(&path).or_else(|| modified_at(&path));
                     // No date means the file is already gone, or cannot be reached.
                     if started_at.is_some_and(|at| is_old(at, older_than)) && remove_record(&path)?
                     {
@@ -455,7 +399,7 @@ impl Ledger {
                         id: id.to_owned(),
                         path,
                     })
-                } else if name.starts_with('.') && name.ends_with(STAGING_SUFFIX) {
+                } else if is_staging(&name) {
                     Some(Entry::Staging(path))
                 } else {
                     None
@@ -467,10 +411,8 @@ impl Ledger {
 
     /// A new run id, with an empty record created for it so that no other run can take it.
     fn reserve_id(&self, now: SystemTime) -> Result<String, Failure> {
-        let mut options = fs::OpenOptions::new();
+        let mut options = private_options();
         options.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         for _ in 0..ID_ATTEMPTS {
             let id = new_id(now);
             let path = self.record_path(&id);
@@ -486,15 +428,9 @@ impl Ledger {
         )))
     }
 
-    /// Writes the run's record: [`Ledger::stage`], then [`Ledger::commit`].
+    /// Writes the run's record in place of its previous version, in one step (see
+    /// [`replace_private`]).
     fn write(&self, run: &Run) -> Result<(), Failure> {
-        let staged = self.stage(run)?;
-        self.commit(&staged, &run.id)
-    }
-
-    /// Writes the new version of a record to a file of its own beside it, synced to disk,
-    /// and returns that file's path. The record itself is not touched.
-    fn stage(&self, run: &Run) -> Result<PathBuf, Failure> {
         let path = self.record_path(&run.id);
         let mut text = serde_json::to_string_pretty(run).map_err(|error| {
             Failure::unexpected(format!(
@@ -503,27 +439,8 @@ impl Ledger {
             ))
         })?;
         text.push('\n');
-        let write = WRITES_MADE.fetch_add(1, Ordering::Relaxed);
-        let staged = self.dir.join(format!(
-            ".{}.{}.{write}{STAGING_SUFFIX}",
-            run.id,
-            std::process::id()
-        ));
-        if let Err(error) = write_private(&staged, text.as_bytes()) {
-            let _ = fs::remove_file(&staged);
-            return Err(record_failure("cannot write", &path, &error));
-        }
-        Ok(staged)
-    }
-
-    /// Puts a staged version in place of its record. The rename is one step, so a reader
-    /// finds either the previous version or the new one, whole.
-    fn commit(&self, staged: &Path, id: &str) -> Result<(), Failure> {
-        let path = self.record_path(id);
-        fs::rename(staged, &path).map_err(|error| {
-            let _ = fs::remove_file(staged);
-            record_failure("cannot write", &path, &error)
-        })
+        replace_private(&path, text.as_bytes())
+            .map_err(|error| record_failure("cannot write", &path, &error))
     }
 
     fn dir_failure(&self, what: &str, error: &io::Error) -> Failure {
@@ -546,6 +463,19 @@ enum Entry {
 enum RecordError {
     Io(io::Error),
     Invalid(serde_json::Error),
+}
+
+/// When the run of a record started, read without the rest of the record: pruning reads
+/// every record, and their inputs can be large. `None` when the record cannot be read.
+fn read_started_at(path: &Path) -> Option<u64> {
+    #[derive(Deserialize)]
+    struct Started {
+        started_at: u64,
+    }
+    let text = fs::read_to_string(path).ok()?;
+    serde_json::from_str::<Started>(&text)
+        .ok()
+        .map(|started| started.started_at)
 }
 
 fn read_record(path: &Path) -> Result<Run, RecordError> {
@@ -638,23 +568,35 @@ mod tests {
 
     const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
-    const RUN_STATES: [RunStatus; 6] = [
-        RunStatus::Posting,
-        RunStatus::Waiting,
-        RunStatus::PartlyCollected,
-        RunStatus::Complete,
-        RunStatus::StoppedAtCostCap,
-        RunStatus::Expired,
+    /// Every state of a run, and the name its record gives it.
+    const RUN_STATES: [(RunStatus, &str); 6] = [
+        (RunStatus::Posting, "posting"),
+        (RunStatus::Waiting, "waiting"),
+        (RunStatus::PartlyCollected, "partly_collected"),
+        (RunStatus::Complete, "complete"),
+        (RunStatus::StoppedAtCostCap, "stopped_at_cost_cap"),
+        (RunStatus::Expired, "expired"),
     ];
 
-    const TASK_STATES: [TaskStatus; 4] = [
-        TaskStatus::Queued,
-        TaskStatus::Ready,
-        TaskStatus::Collected,
-        TaskStatus::Failed,
+    /// Every state of a task, and the name its record gives it.
+    const TASK_STATES: [(TaskStatus, &str); 4] = [
+        (TaskStatus::Queued, "queued"),
+        (TaskStatus::Ready, "ready"),
+        (TaskStatus::Collected, "collected"),
+        (TaskStatus::Failed, "failed"),
     ];
 
     const ENDPOINT: &str = "serp/google/organic/task_post";
+
+    /// A new run of [`ENDPOINT`] over these inputs.
+    fn new_run(inputs: Vec<Value>, tag: Option<String>) -> NewRun {
+        NewRun {
+            endpoint: ENDPOINT.to_owned(),
+            inputs,
+            tag,
+            ..NewRun::default()
+        }
+    }
 
     fn keywords(words: &[&str]) -> Vec<Value> {
         words
@@ -696,7 +638,7 @@ mod tests {
         let ledger = Ledger::open_at(dir.path(), now).unwrap();
 
         let run = ledger
-            .create_at(ENDPOINT, keywords(&["a", "b"]), None, now)
+            .create_at(new_run(keywords(&["a", "b"]), None), now)
             .unwrap();
 
         assert!(is_run_id(&run.id) && run.id.len() <= 16, "{}", run.id);
@@ -712,11 +654,11 @@ mod tests {
         assert_eq!(file_names(dir.path()), [format!("{}.json", run.id)]);
 
         let tagged = ledger
-            .create(ENDPOINT, keywords(&["c"]), Some("my-batch".to_owned()))
+            .create(new_run(keywords(&["c"]), Some("my-batch".to_owned())))
             .unwrap();
         assert_eq!(tagged.tag, "my-batch");
         let blank = ledger
-            .create(ENDPOINT, keywords(&["d"]), Some(String::new()))
+            .create(new_run(keywords(&["d"]), Some(String::new())))
             .unwrap();
         assert_eq!(blank.tag, blank.id);
     }
@@ -732,12 +674,7 @@ mod tests {
                 .map(|_| {
                     scope.spawn(|| {
                         (0..50)
-                            .map(|_| {
-                                ledger
-                                    .create_at(ENDPOINT, Vec::new(), None, now)
-                                    .unwrap()
-                                    .id
-                            })
+                            .map(|_| ledger.create_at(new_run(Vec::new(), None), now).unwrap().id)
                             .collect::<Vec<_>>()
                     })
                 })
@@ -763,7 +700,7 @@ mod tests {
         let now = SystemTime::now();
         let ledger = Ledger::open_at(dir.path(), now).unwrap();
         let mut run = ledger
-            .create_at(ENDPOINT, keywords(&["a", "b", "c"]), None, now)
+            .create_at(new_run(keywords(&["a", "b", "c"]), None), now)
             .unwrap();
         assert_eq!(run.unposted_inputs(), [0, 1, 2]);
 
@@ -828,13 +765,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ledger = Ledger::open(dir.path()).unwrap();
 
-        for status in RUN_STATES {
-            let mut run = ledger.create(ENDPOINT, keywords(&["a"]), None).unwrap();
+        for (status, name) in RUN_STATES {
+            let mut run = ledger.create(new_run(keywords(&["a"]), None)).unwrap();
             run.status = status;
             run.tasks = TASK_STATES
                 .iter()
                 .enumerate()
-                .map(|(n, &status)| TaskRecord {
+                .map(|(n, &(status, _))| TaskRecord {
                     status,
                     ..TaskRecord::queued(format!("task-{n}"), [0])
                 })
@@ -844,13 +781,17 @@ mod tests {
             let read = ledger.get(&run.id).unwrap().unwrap();
             assert_eq!(read.status, status);
             let task_states: Vec<TaskStatus> = read.tasks.iter().map(|task| task.status).collect();
-            assert_eq!(task_states, TASK_STATES);
+            assert!(
+                task_states
+                    .iter()
+                    .eq(TASK_STATES.iter().map(|(status, _)| status))
+            );
 
             let text = fs::read_to_string(ledger.record_path(&run.id)).unwrap();
             let record: Value = serde_json::from_str(&text).unwrap();
-            assert_eq!(record["status"], status.name());
-            for (task, status) in record["tasks"].as_array().unwrap().iter().zip(TASK_STATES) {
-                assert_eq!(task["status"], status.name());
+            assert_eq!(record["status"], name);
+            for (task, (_, name)) in record["tasks"].as_array().unwrap().iter().zip(TASK_STATES) {
+                assert_eq!(task["status"], name);
             }
         }
         assert_eq!(ledger.list().unwrap().len(), RUN_STATES.len());
@@ -860,7 +801,7 @@ mod tests {
     fn records_are_plain_json_text_and_nothing_else_is_kept() {
         let dir = tempfile::tempdir().unwrap();
         let ledger = Ledger::open(dir.path()).unwrap();
-        let mut run = ledger.create(ENDPOINT, keywords(&["a"]), None).unwrap();
+        let mut run = ledger.create(new_run(keywords(&["a"]), None)).unwrap();
         run.tasks.push(TaskRecord::queued("task-a", [0]));
         run.status = RunStatus::Waiting;
         ledger.save(&mut run).unwrap();
@@ -900,7 +841,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("state").join("runs");
         let ledger = Ledger::open(&dir).unwrap();
-        let mut run = ledger.create(ENDPOINT, keywords(&["a"]), None).unwrap();
+        let mut run = ledger.create(new_run(keywords(&["a"]), None)).unwrap();
         ledger.save(&mut run).unwrap();
 
         let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
@@ -912,9 +853,7 @@ mod tests {
     fn a_write_cut_off_halfway_leaves_the_previous_version_readable() {
         let dir = tempfile::tempdir().unwrap();
         let ledger = Ledger::open(dir.path()).unwrap();
-        let mut run = ledger
-            .create(ENDPOINT, keywords(&["a", "b"]), None)
-            .unwrap();
+        let mut run = ledger.create(new_run(keywords(&["a", "b"]), None)).unwrap();
         run.tasks.push(TaskRecord::queued("task-a", [0]));
         run.status = RunStatus::Waiting;
         ledger.save(&mut run).unwrap();
@@ -924,11 +863,12 @@ mod tests {
         // half on disk, and the rename that would put it in place never happens.
         run.tasks.push(TaskRecord::queued("task-b", [1]));
         run.cost = 0.0012;
-        let staged = ledger.stage(&run).unwrap();
-        let text = fs::read(&staged).unwrap();
+        let text = serde_json::to_string_pretty(&run).unwrap();
+        let staged = dir.path().join(format!(".{}.json.1.0.tmp", run.id));
         fs::write(&staged, &text[..text.len() / 2]).unwrap();
         // Another process killed after its write, before its rename.
-        let complete = ledger.stage(&run).unwrap();
+        let complete = dir.path().join(format!(".{}.json.2.0.tmp", run.id));
+        fs::write(&complete, &text).unwrap();
 
         let reopened = Ledger::open(dir.path()).unwrap();
         assert_eq!(reopened.get(&run.id).unwrap(), Some(previous.clone()));
@@ -947,13 +887,13 @@ mod tests {
         let ledger = Ledger::open_at(dir.path(), now).unwrap();
         let ago = |seconds: u64| now - Duration::from_secs(seconds);
         let oldest = ledger
-            .create_at(ENDPOINT, Vec::new(), None, ago(300))
+            .create_at(new_run(Vec::new(), None), ago(300))
             .unwrap();
         let newest = ledger
-            .create_at(ENDPOINT, Vec::new(), None, ago(100))
+            .create_at(new_run(Vec::new(), None), ago(100))
             .unwrap();
         let middle = ledger
-            .create_at(ENDPOINT, Vec::new(), None, ago(200))
+            .create_at(new_run(Vec::new(), None), ago(200))
             .unwrap();
         fs::write(dir.path().join("broken.json"), "{ \"id\": ").unwrap();
         fs::write(dir.path().join("notes.txt"), "not a run").unwrap();
@@ -975,10 +915,10 @@ mod tests {
         let now = SystemTime::now();
         let ledger = Ledger::open_at(dir.path(), now).unwrap();
         let old = ledger
-            .create_at(ENDPOINT, Vec::new(), None, now - 31 * DAY)
+            .create_at(new_run(Vec::new(), None), now - 31 * DAY)
             .unwrap();
         let recent = ledger
-            .create_at(ENDPOINT, Vec::new(), None, now - 29 * DAY)
+            .create_at(new_run(Vec::new(), None), now - 29 * DAY)
             .unwrap();
         // A broken record is dated by its file, and so is a leftover staging file.
         let broken_old = dir.path().join("brokenold.json");
@@ -1017,12 +957,12 @@ mod tests {
         let mut old: Vec<String> = (2..5)
             .map(|days| {
                 ledger
-                    .create_at(ENDPOINT, Vec::new(), None, now - days * DAY)
+                    .create_at(new_run(Vec::new(), None), now - days * DAY)
                     .unwrap()
                     .id
             })
             .collect();
-        let kept = ledger.create_at(ENDPOINT, Vec::new(), None, now).unwrap();
+        let kept = ledger.create_at(new_run(Vec::new(), None), now).unwrap();
 
         let removed = ledger.prune_at(DAY, now).unwrap();
 
@@ -1042,7 +982,7 @@ mod tests {
     fn an_unknown_run_is_none_and_deleting_it_finds_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let ledger = Ledger::open(dir.path()).unwrap();
-        let run = ledger.create(ENDPOINT, Vec::new(), None).unwrap();
+        let run = ledger.create(new_run(Vec::new(), None)).unwrap();
         fs::write(dir.path().join("outside.json"), "{}").unwrap();
 
         assert_eq!(ledger.get("nosuchrun").unwrap(), None);
@@ -1058,9 +998,7 @@ mod tests {
     fn no_result_is_written_to_the_ledger() {
         let dir = tempfile::tempdir().unwrap();
         let ledger = Ledger::open(dir.path()).unwrap();
-        let mut run = ledger
-            .create(ENDPOINT, keywords(&["a", "b"]), None)
-            .unwrap();
+        let mut run = ledger.create(new_run(keywords(&["a", "b"]), None)).unwrap();
         run.tasks = vec![
             TaskRecord::queued("task-a", [0]),
             TaskRecord::queued("task-b", [1]),
@@ -1135,16 +1073,6 @@ mod tests {
         assert_eq!(saved["profile"], "work");
         assert_eq!(saved["tasks"][0]["priority"], 2);
         assert_eq!(saved["status"], "complete");
-    }
-
-    #[test]
-    fn the_default_ledger_is_in_the_per_user_state_directory() {
-        if let Some(dir) = default_dir() {
-            assert!(
-                dir.ends_with(Path::new("dataforseo-cli").join("runs")),
-                "{dir:?}"
-            );
-        }
     }
 
     #[test]

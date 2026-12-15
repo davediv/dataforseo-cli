@@ -16,6 +16,9 @@
 //! `40602` while the task is still queued. The readiness list (`tasks_ready`) is not used: it
 //! stops listing a task once the task is collected, keeps 3 days and 1,000 tasks, and on the
 //! sandbox lists dummy tasks, while asking for a result is free and always answers.
+//!
+//! `dfs runs resume` collects a recorded run the same way, without posting: it fetches every
+//! result again, those printed before included, from the host the run posted to.
 
 use std::time::{Duration, Instant as StdInstant};
 
@@ -24,24 +27,41 @@ use dataforseo_client::{Client, Error, ErrorKind, Response, Task, trimmed_path};
 use serde_json::{Map, Value};
 use tokio::time::{Instant, sleep_until, timeout_at};
 
-use crate::commands::api::{cost, counted, items_in, results, task_failure};
 use crate::config::{ConfigFile, DEFAULT_WAIT_LIMIT};
-use crate::credentials;
+use crate::credentials::{self, Credentials};
+use crate::env::PROFILE_VAR;
 use crate::exit::FailureKind;
 use crate::failure::Failure;
-use crate::ledger::{Ledger, Run, RunStatus, TaskRecord, TaskStatus};
+use crate::ledger::{Ledger, NewRun, Run, RunStatus, TaskRecord, TaskStatus};
+use crate::output::{self, counted, items_in, results, summary_tail};
 use crate::request::Request;
 use crate::shape::Shape;
-use crate::shell::{Reporter, Shell};
+use crate::shell::Shell;
 
 /// How long to wait between two rounds of asking for the results of queued tasks.
-pub const POLL_INTERVAL: Duration = Duration::from_secs(3);
+const POLL_INTERVAL: Duration = Duration::from_secs(3);
 
 /// The status codes of a task that is not ready yet: handed to a worker, and in the queue.
 const QUEUED_CODES: [u32; 2] = [40601, 40602];
 
 /// The status code of a task whose results the API no longer holds.
 const EXPIRED_CODE: u32 = 40403;
+
+/// Whether a status code says that the task failed for good, so that asking for its result
+/// again gives the same answer: the search engine or the task's execution failed (40101,
+/// 40103), the task was deleted (40105), a model or the target page ran out of time (40107,
+/// 50401, 50402), the target was unfit (40404 to 40408), or a field of the task was invalid
+/// (405xx).
+///
+/// Any other refusal is about the request rather than the task, such as the credentials,
+/// the balance, the IP address, the path, or a task id another account posted (40401), or
+/// says the API is in trouble: it stops the collection and leaves the task to a resume.
+const fn failed_for_good(code: u32) -> bool {
+    matches!(
+        code,
+        40101 | 40103 | 40105 | 40107 | 40404..=40408 | 40500..=40599 | 50401 | 50402
+    )
+}
 
 /// The result variant collected unless another is asked for.
 const DEFAULT_VARIANT: &str = "advanced";
@@ -55,18 +75,20 @@ pub struct Plan<'a> {
 }
 
 impl<'a> Plan<'a> {
-    /// The plan for a call to `path`, whose catalogue entry is `endpoint`, collecting the
-    /// results `variant` names (`advanced` when it names none and the endpoint has it).
+    /// The plan for a call to `path`, collecting the results `variant` names (`advanced`
+    /// when it names none and the endpoint has it, its first results otherwise).
     ///
     /// A usage error when `path` is not a task-post endpoint of the catalogue, when the
     /// endpoint has no task-result sibling, or when it has no variant of that name.
     pub fn new(
         catalogue: &'a Catalogue,
-        endpoint: Option<&'a Endpoint>,
         path: &str,
         variant: Option<&str>,
     ) -> Result<Self, Failure> {
-        let Some(post) = endpoint.filter(|endpoint| endpoint.kind() == Kind::TaskPost) else {
+        let Some(post) = catalogue
+            .get(path)
+            .filter(|endpoint| endpoint.kind() == Kind::TaskPost)
+        else {
             return Err(Failure::usage(format!(
                 "--wait runs the task workflow, which starts at a task_post endpoint, and \
                  {path} is not one"
@@ -74,16 +96,20 @@ impl<'a> Plan<'a> {
             .with_hint("Call it without --wait, or find its task_post path with `dfs search`."));
         };
         let siblings = catalogue.results_of(post);
+        if siblings.is_empty() {
+            return Err(Failure::usage(format!(
+                "{} has no task_get endpoint in the catalogue to collect results from",
+                post.path()
+            ))
+            .with_hint(
+                "Post without --wait, and fetch the results with `dfs api` on its endpoint.",
+            ));
+        }
         let variants: Vec<String> = siblings.iter().map(|results| variant_of(results)).collect();
+        let position = |name: &str| variants.iter().position(|variant| variant == name);
         let chosen = match variant {
-            Some(name) => variants.iter().position(|variant| variant == name),
-            None => variants
-                .iter()
-                .position(|variant| variant == DEFAULT_VARIANT)
-                .or((!siblings.is_empty()).then_some(0)),
-        };
-        let Some(chosen) = chosen else {
-            return Err(no_variant(post, variant, &variants));
+            Some(name) => position(name).ok_or_else(|| unknown_variant(post, name, &variants))?,
+            None => position(DEFAULT_VARIANT).unwrap_or(0),
         };
         Ok(Self {
             post,
@@ -92,32 +118,21 @@ impl<'a> Plan<'a> {
     }
 }
 
-/// The failure for a task-post endpoint without the results asked for.
-fn no_variant(post: &Endpoint, variant: Option<&str>, variants: &[String]) -> Failure {
+/// The failure for a task-post endpoint without the variant of results asked for.
+fn unknown_variant(post: &Endpoint, variant: &str, variants: &[String]) -> Failure {
     let named: Vec<&str> = variants
         .iter()
         .map(String::as_str)
         .filter(|variant| !variant.is_empty())
         .collect();
-    match variant {
-        _ if variants.is_empty() => Failure::usage(format!(
-            "{} has no task_get endpoint in the catalogue to collect results from",
-            post.path()
-        ))
-        .with_hint("Post without --wait, and fetch the results with `dfs api` on its endpoint."),
-        Some(variant) => {
-            let failure = Failure::usage(format!(
-                "{} has no {variant} results to collect",
-                post.path()
-            ));
-            if named.is_empty() {
-                failure.with_hint("Leave out --result: it has one kind of result.")
-            } else {
-                failure.with_hint(format!("Use --result with one of: {}.", named.join(", ")))
-            }
-        }
-        // A plan without a variant asked for takes the first there is.
-        None => Failure::unexpected("no results to collect"),
+    let failure = Failure::usage(format!(
+        "{} has no {variant} results to collect",
+        post.path()
+    ));
+    if named.is_empty() {
+        failure.with_hint("Leave out --result: it has one kind of result.")
+    } else {
+        failure.with_hint(format!("Use --result with one of: {}.", named.join(", ")))
     }
 }
 
@@ -134,8 +149,8 @@ fn variant_of(results: &Endpoint) -> String {
     segments.join("/")
 }
 
-/// How a run of the workflow prints and collects.
-#[derive(Debug, Clone, Copy, Default)]
+/// How a run of the workflow prints, collects and waits.
+#[derive(Debug, Clone, Copy)]
 pub struct Options {
     /// Print each task's whole response instead of its results.
     pub raw: bool,
@@ -156,9 +171,10 @@ pub fn run(
     options: Options,
     started: StdInstant,
 ) -> Result<(), Failure> {
-    let limit = wait_limit(shell, options.wait_limit)?;
     let mut tasks = tasks_of(request.body)?;
-    let client = credentials::client(shell)?;
+    let (limit, credentials) = settings(shell, options.wait_limit)?;
+    let sandbox = shell.options().sandbox;
+    let client = credentials::connect(shell, credentials, sandbox)?;
     let ledger = shell.ledger()?;
 
     // The caller's own tag, when they gave one, tags the run; the run id does otherwise.
@@ -166,11 +182,13 @@ pub fn run(
         .iter()
         .find_map(|task| task.get("tag").and_then(Value::as_str))
         .map(str::to_owned);
-    let inputs = tasks.iter().cloned().map(Value::Object).collect();
-    let mut run = ledger.create(plan.post.path(), inputs, tag)?;
-    run.results = plan.results.path().to_owned();
-    run.sandbox = shell.options().sandbox;
-    ledger.save(&mut run)?;
+    let mut run = ledger.create(NewRun {
+        endpoint: plan.post.path().to_owned(),
+        results: plan.results.path().to_owned(),
+        sandbox,
+        inputs: tasks.iter().cloned().map(Value::Object).collect(),
+        tag,
+    })?;
     for task in &mut tasks {
         if task.get("tag").is_none_or(Value::is_null) {
             task.insert("tag".to_owned(), run.tag.clone().into());
@@ -184,56 +202,97 @@ pub fn run(
         plan.post.path(),
         limit.as_secs()
     ));
-    let collector = Collector {
-        client: &client,
-        ledger: &ledger,
-        options,
-        poll: poll_interval(shell),
-    };
-    let reporter = shell.reporter();
-    let body = Value::Array(tasks.into_iter().map(Value::Object).collect());
-    let deadline = Instant::from_std(started + limit);
-    let collection = shell.block_on(async {
-        let posted = client
-            .request(request.method, &request.path, Some(&body))
-            .await;
+    let collector = Collector::new(shell, &client, &ledger, options, started + limit);
+    let reader: &Shell = shell;
+    let collection = reader.block_on(async {
+        let posted = {
+            // The body is only needed until it is sent.
+            let body = Value::Array(tasks.into_iter().map(Value::Object).collect());
+            client
+                .request(request.method, &request.path, Some(&body))
+                .await
+        };
         let response = match posted {
             Ok(response) => response,
-            Err(error) => return Err(unposted(&ledger, &run, &error, &reporter)),
+            Err(error) => return Err(unposted(reader, &ledger, &run, &error)),
         };
         record_posted(&ledger, &mut run, &response)?;
-        collector.collect(&mut run, deadline, true).await
+        collector.collect(&mut run, true).await
     })??;
-    let report = Report {
-        limit,
-        elapsed: started.elapsed(),
-        resume: resume_command(shell, &run.id),
-    };
-    finish(shell, shape, &run, collection, &report)
+    finish(shell, shape, &run, collection, limit, started)
 }
 
-/// The wait limit: the flag's, else the config file's, else 100 seconds.
-pub fn wait_limit(shell: &Shell, flag: Option<u64>) -> Result<Duration, Failure> {
-    let seconds = match flag {
-        Some(seconds) => seconds,
-        None => {
-            let (_, config, _) = ConfigFile::open(shell)?;
-            config.wait_limit.unwrap_or(DEFAULT_WAIT_LIMIT)
+/// Collects a recorded run again, without posting, and prints its results as [`run`]
+/// does: every result that is ready, those printed before included, from the host the run
+/// posted to. `started` is when the command started: the wait limit counts from it.
+pub fn resume(
+    shell: &mut Shell,
+    shape: &Shape,
+    ledger: &Ledger,
+    mut run: Run,
+    options: Options,
+    started: StdInstant,
+) -> Result<(), Failure> {
+    if run.status == RunStatus::Expired {
+        return Err(expired_failure(&run.id));
+    }
+    if run.results.is_empty() {
+        return Err(Failure::unexpected(format!(
+            "run {} records no endpoint to collect its results from",
+            run.id
+        )));
+    }
+    if run.tasks.is_empty() {
+        // Its post got no reply: the tasks it may have made are unknown, and the run is kept
+        // as it is to say so.
+        return Err(Failure::usage(format!(
+            "run {} has no task to collect: its post got no reply",
+            run.id
+        ))
+        .with_hint(format!(
+            "Any task the API made for it carries tag {}: look for it among the endpoint's \
+             ready tasks.",
+            run.tag
+        )));
+    }
+    let (limit, credentials) = settings(shell, options.wait_limit)?;
+    let client = credentials::connect(shell, credentials, run.sandbox)?;
+    let collector = Collector::new(shell, &client, ledger, options, started + limit);
+    let collection = shell.block_on(collector.collect(&mut run, false))??;
+    finish(shell, shape, &run, collection, limit, started)
+}
+
+/// The wait limit and the credentials of a run, from one reading of the config file at
+/// most. The limit is the flag's, else the config file's, else 100 seconds.
+fn settings(shell: &Shell, flag: Option<u64>) -> Result<(Duration, Credentials), Failure> {
+    let (seconds, credentials) = match (flag, credentials::from_env(shell.env())) {
+        (Some(seconds), Some(credentials)) => (seconds, credentials),
+        (flag, from_env) => {
+            let (_, config, profile) = ConfigFile::open(shell)?;
+            let seconds = flag.or(config.wait_limit).unwrap_or(DEFAULT_WAIT_LIMIT);
+            let credentials = match from_env {
+                Some(credentials) => credentials,
+                None => credentials::of_profile(&config, profile)?,
+            };
+            (seconds, credentials)
         }
     };
-    Ok(Duration::from_secs(seconds))
+    Ok((Duration::from_secs(seconds), credentials))
 }
 
-/// How long to wait between two rounds of asking for results.
-pub fn poll_interval(shell: &Shell) -> Duration {
-    shell.env().poll_interval().unwrap_or(POLL_INTERVAL)
-}
-
-/// The command that collects a run again.
-pub fn resume_command(shell: &Shell, id: &str) -> String {
-    match shell.options().profile.as_deref() {
-        Some(profile) if !profile.is_empty() => format!("dfs runs resume {id} --profile {profile}"),
-        _ => format!("dfs runs resume {id}"),
+/// The command that collects a run again. It names the profile `--profile` or
+/// `DATAFORSEO_PROFILE` chose, because the run's tasks can only be fetched by the account
+/// that posted them, and another shell may not set that variable.
+fn resume_command(shell: &Shell, id: &str) -> String {
+    let profile = shell
+        .options()
+        .profile
+        .as_deref()
+        .filter(|profile| !profile.is_empty())
+        .or_else(|| shell.env().var(PROFILE_VAR));
+    match profile {
+        Some(profile) => format!("dfs runs resume {id} --profile {profile}"),
+        None => format!("dfs runs resume {id}"),
     }
 }
 
@@ -262,22 +321,16 @@ fn tasks_of(body: Option<Value>) -> Result<Vec<Map<String, Value>>, Failure> {
 /// What becomes of the run when posting its tasks failed. A request that went out and got
 /// no reply may have reached the API, so its run is kept, with a warning naming its tag; any
 /// other failure posted nothing, and its run is deleted.
-fn unposted(ledger: &Ledger, run: &Run, error: &Error, reporter: &Reporter) -> Failure {
-    let failure = Failure::from(error);
+fn unposted(shell: &Shell, ledger: &Ledger, run: &Run, error: &Error) -> Failure {
     if error.kind() == ErrorKind::Network && !error.is_connect_failure() {
-        reporter.warn(&format!(
+        shell.warn(&format!(
             "run {} is kept: its tasks may have reached the API without a reply, tagged {}",
             run.id, run.tag
         ));
-        return failure;
+    } else if let Err(unrecorded) = ledger.delete(&run.id) {
+        shell.warn(unrecorded.message());
     }
-    match ledger.delete(&run.id) {
-        Ok(_) => failure,
-        Err(unrecorded) => {
-            reporter.warn(unrecorded.message());
-            failure
-        }
-    }
+    Failure::from(error)
 }
 
 /// Records the tasks the API accepted, and what they cost, in the run. When it accepted none
@@ -307,27 +360,28 @@ fn record_posted(ledger: &Ledger, run: &mut Run, response: &Response) -> Result<
 }
 
 /// Fetches the results of a run's tasks, waiting for those still queued.
-#[derive(Debug)]
-pub struct Collector<'a> {
-    pub client: &'a Client,
-    pub ledger: &'a Ledger,
-    pub options: Options,
+struct Collector<'a> {
+    client: &'a Client,
+    ledger: &'a Ledger,
+    options: Options,
     /// How long to wait between two rounds of asking.
-    pub poll: Duration,
+    poll: Duration,
+    /// When to stop waiting: the wait limit.
+    deadline: Instant,
 }
 
 /// What collecting a run's tasks gave.
 #[derive(Debug, Default)]
-pub struct Collection {
+struct Collection {
     /// The results of the tasks fetched, in the order of the tasks: their `result` lists
     /// joined, or each task's whole response with `--raw`.
-    pub output: Vec<Value>,
+    output: Vec<Value>,
     /// How many tasks were fetched.
-    pub fetched: usize,
+    fetched: usize,
     /// The rows their results hold.
-    pub items: usize,
+    items: usize,
     /// A failure that stopped the collection early, such as a network failure.
-    pub stopped: Option<Failure>,
+    stopped: Option<Failure>,
 }
 
 /// What asking a task's result endpoint gave.
@@ -336,61 +390,64 @@ enum Fetched {
     Ready(Response),
     /// The task is still queued, with this code.
     Queued(u32),
-    /// The task failed, or the API refused its result.
+    /// The task failed for good.
     Failed(Error),
     /// The API no longer holds the task's result.
     Expired,
-    /// The request failed in a way that says nothing of the task, such as a network failure.
+    /// The request failed in a way that says nothing of the task, such as a network failure
+    /// or a refusal of the account: a resume asks again.
     Stopped(Error),
 }
 
 impl Fetched {
+    /// What an answer says, whatever its shape: a complete response holds the task's
+    /// status in its one task, and a trimmed one, which has no envelope, at its top level.
     fn of(answer: Result<Response, Error>) -> Self {
-        match answer {
+        let error = match answer {
             Ok(response) => match response.tasks().first().and_then(Task::error) {
-                Some(error) if error.api_code() == Some(EXPIRED_CODE) => Self::Expired,
-                Some(error) => match queued_code(error) {
-                    Some(code) => Self::Queued(code),
-                    None => Self::Failed(error.clone()),
-                },
-                None => Self::Ready(response),
+                Some(error) => error.clone(),
+                None => return Self::Ready(response),
             },
-            // A trimmed response has no envelope: the task's status is its top-level one.
-            Err(error) if error.api_code() == Some(EXPIRED_CODE) => Self::Expired,
-            Err(error) => match queued_code(&error) {
-                Some(code) => Self::Queued(code),
-                None if error.kind() == ErrorKind::ApiRejection
-                    && !error.is_retryable()
-                    && !error.retries_exhausted() =>
-                {
-                    Self::Failed(error)
-                }
-                None => Self::Stopped(error),
-            },
+            Err(error) => error,
+        };
+        match error.api_code() {
+            Some(EXPIRED_CODE) => Self::Expired,
+            Some(code) if QUEUED_CODES.contains(&code) => Self::Queued(code),
+            Some(code) if failed_for_good(code) => Self::Failed(error),
+            _ => Self::Stopped(error),
         }
     }
 }
 
-/// The code of a task that is not ready yet, when the error is one.
-fn queued_code(error: &Error) -> Option<u32> {
-    error.api_code().filter(|code| QUEUED_CODES.contains(code))
-}
+impl<'a> Collector<'a> {
+    /// A collector that asks `client` and records in `ledger` until `deadline`.
+    fn new(
+        shell: &Shell,
+        client: &'a Client,
+        ledger: &'a Ledger,
+        options: Options,
+        deadline: StdInstant,
+    ) -> Self {
+        Self {
+            client,
+            ledger,
+            options,
+            poll: shell.env().poll_interval().unwrap_or(POLL_INTERVAL),
+            deadline: Instant::from_std(deadline),
+        }
+    }
 
-impl Collector<'_> {
     /// Fetches the result of every task of `run` that has not failed, a task collected
-    /// before included, until each is fetched or failed or `deadline` comes. A request still
-    /// running at the deadline is dropped: fetching a result again is free. The run's record
-    /// follows each change, and its status says where it ended. When the API says a task's
-    /// results have expired, the run is marked expired and the collection stops.
+    /// before included, until each is fetched or failed or the deadline comes. A request
+    /// still running at the deadline is dropped: fetching a result again is free. The run's
+    /// record follows each task collected or failed, and its status says where it ended.
+    /// When the API says a task's results have expired, the run is marked expired and the
+    /// collection stops.
     ///
     /// With `wait_first`, one interval passes before the first round, as after posting, when
     /// no task can be ready yet.
-    pub async fn collect(
-        &self,
-        run: &mut Run,
-        deadline: Instant,
-        wait_first: bool,
-    ) -> Result<Collection, Failure> {
+    async fn collect(&self, run: &mut Run, wait_first: bool) -> Result<Collection, Failure> {
+        let deadline = self.deadline;
         let trimmed = !self.options.full
             && Catalogue::embedded()
                 .get(&run.results)
@@ -422,18 +479,13 @@ impl Collector<'_> {
                         outputs[index] = Some(if self.options.raw {
                             vec![response.into_raw()]
                         } else {
-                            match results(response) {
-                                Value::Array(results) => results,
-                                other => vec![other],
-                            }
+                            results(response)
                         });
                         changed |= task.status != TaskStatus::Collected;
                         task.status = TaskStatus::Collected;
                     }
-                    Fetched::Queued(code) => {
-                        changed |= task.status_code != Some(code);
-                        task.status_code = Some(code);
-                    }
+                    // Not worth a write of its own: the last save records it.
+                    Fetched::Queued(code) => task.status_code = Some(code),
                     Fetched::Failed(error) => {
                         changed = true;
                         task.status = TaskStatus::Failed;
@@ -451,11 +503,11 @@ impl Collector<'_> {
                     }
                 }
             }
-            if changed {
-                self.ledger.save(run)?;
-            }
             if !any_pending(run, &outputs) || Instant::now() >= deadline {
                 break;
+            }
+            if changed {
+                self.ledger.save(run)?;
             }
         }
 
@@ -482,7 +534,7 @@ impl Collector<'_> {
 }
 
 /// The failure of a run whose results the API no longer holds.
-pub fn expired_failure(id: &str) -> Failure {
+fn expired_failure(id: &str) -> Failure {
     Failure::new(
         FailureKind::ApiRejection,
         format!("the results of run {id} have expired: the API keeps them for 30 days"),
@@ -516,27 +568,19 @@ fn result_path(results: &str, id: &str, trimmed: bool) -> String {
     if trimmed { trimmed_path(&path) } else { path }
 }
 
-/// What the end of a collection reports beside the run.
-#[derive(Debug)]
-pub struct Report {
-    /// The wait limit.
-    pub limit: Duration,
-    /// How long the command took.
-    pub elapsed: Duration,
-    /// The command that collects the run again.
-    pub resume: String,
-}
-
 /// Prints what a collection gave: the results fetched on stdout, the run's summary on
 /// stderr, and the failure the run ended in, if any. Expired results end it as rejected
-/// (exit 4); tasks still queued at the wait limit (exit 6); failed tasks in a failure of
-/// their own (exit 4) or a partial failure (exit 5).
-pub fn finish(
+/// (exit 4); a failure that stopped the collection, such as a network failure, as that
+/// failure, with the resume command in its hint; tasks still queued at the wait limit
+/// `limit` (exit 6); failed tasks in a failure of their own (exit 4) or a partial failure
+/// (exit 5).
+fn finish(
     shell: &mut Shell,
     shape: &Shape,
     run: &Run,
     collection: Collection,
-    report: &Report,
+    limit: Duration,
+    started: StdInstant,
 ) -> Result<(), Failure> {
     let tasks = run.tasks.len();
     let failed: Vec<&TaskRecord> = run
@@ -545,21 +589,18 @@ pub fn finish(
         .filter(|task| task.status == TaskStatus::Failed)
         .collect();
     let pending = tasks - failed.len() - collection.fetched;
-    let mut summary = format!(
-        "run {} · {} of {} collected",
+    let summary = format!(
+        "run {} · {} of {} collected{}",
         run.id,
         collection.fetched,
-        counted(tasks, "task")
+        counted(tasks, "task"),
+        summary_tail(
+            failed.len(),
+            collection.items,
+            Some(run.cost),
+            started.elapsed()
+        )
     );
-    if !failed.is_empty() {
-        summary.push_str(&format!(", {} failed", failed.len()));
-    }
-    summary.push_str(&format!(
-        " · {} · {} USD · {:.2} s",
-        counted(collection.items, "item"),
-        cost(run.cost),
-        report.elapsed.as_secs_f64()
-    ));
 
     let printed = if collection.fetched > 0 {
         shape.print(shell, Value::Array(collection.output))
@@ -569,7 +610,7 @@ pub fn finish(
     shell.note(&summary);
     let resume = format!(
         "Collect the rest later, at no cost, with `{}`.",
-        report.resume
+        resume_command(shell, &run.id)
     );
     let failure = if run.status == RunStatus::Expired {
         // Nothing is left to collect, so no resume is offered.
@@ -587,7 +628,7 @@ pub fn finish(
                 format!(
                     "the wait limit of {} s was reached with {pending} of {} not ready yet \
                      (run {})",
-                    report.limit.as_secs(),
+                    limit.as_secs(),
                     counted(tasks, "task"),
                     run.id
                 ),
@@ -597,16 +638,9 @@ pub fn finish(
     } else {
         failed
             .first()
-            .map(|first| task_failure(failure_of(first), failed.len(), tasks))
+            .map(|first| failure_of(first).of_tasks(failed.len(), tasks))
     };
-    match (failure, printed) {
-        (Some(failure), Err(unprinted)) => {
-            shell.warn(unprinted.message());
-            Err(failure)
-        }
-        (Some(failure), Ok(())) => Err(failure),
-        (None, printed) => printed,
-    }
+    output::conclude(shell, failure, printed)
 }
 
 /// The failure a failed task of the ledger stands for.
@@ -642,21 +676,20 @@ mod tests {
     #[test]
     fn the_advanced_results_are_collected_unless_another_variant_is_asked_for() {
         let catalogue = Catalogue::embedded();
-        let post = catalogue.get("serp/google/organic/task_post");
         let path = "serp/google/organic/task_post";
 
-        let plan = Plan::new(catalogue, post, path, None).unwrap();
+        let plan = Plan::new(catalogue, path, None).unwrap();
         assert_eq!(
             plan.results.path(),
             "serp/google/organic/task_get/advanced/{id}"
         );
-        let plan = Plan::new(catalogue, post, path, Some("html")).unwrap();
+        let plan = Plan::new(catalogue, path, Some("html")).unwrap();
         assert_eq!(
             plan.results.path(),
             "serp/google/organic/task_get/html/{id}"
         );
 
-        let failure = Plan::new(catalogue, post, path, Some("fancy")).unwrap_err();
+        let failure = Plan::new(catalogue, path, Some("fancy")).unwrap_err();
         assert_eq!(failure.exit_code(), 2);
         assert!(failure.hint().unwrap().contains("advanced"), "{failure}");
     }
@@ -666,7 +699,7 @@ mod tests {
         let catalogue = Catalogue::embedded();
         let path = "ai_optimization/chat_gpt/llm_responses/task_post";
 
-        let plan = Plan::new(catalogue, catalogue.get(path), path, None).unwrap();
+        let plan = Plan::new(catalogue, path, None).unwrap();
         assert_eq!(
             plan.results.path(),
             "ai_optimization/chat_gpt/llm_responses/task_get/{id}"
@@ -677,10 +710,10 @@ mod tests {
     fn only_a_task_post_endpoint_with_results_runs_the_workflow() {
         let catalogue = Catalogue::embedded();
         for path in ["serp/google/organic/live/advanced", "on_page/task_post"] {
-            let failure = Plan::new(catalogue, catalogue.get(path), path, None).unwrap_err();
+            let failure = Plan::new(catalogue, path, None).unwrap_err();
             assert_eq!(failure.exit_code(), 2, "{path}: {failure}");
         }
-        let failure = Plan::new(catalogue, None, "x/task_post", None).unwrap_err();
+        let failure = Plan::new(catalogue, "x/task_post", None).unwrap_err();
         assert_eq!(failure.exit_code(), 2);
     }
 

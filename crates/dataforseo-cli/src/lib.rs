@@ -17,6 +17,7 @@ mod credentials;
 pub mod env;
 pub mod exit;
 pub mod failure;
+mod files;
 pub mod ledger;
 mod output;
 mod request;

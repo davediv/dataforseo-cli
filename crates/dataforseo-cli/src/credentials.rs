@@ -5,9 +5,9 @@
 
 use std::fmt;
 
-use dataforseo_client::{Client, Host};
+use dataforseo_client::Client;
 
-use crate::config::ConfigFile;
+use crate::config::{Config, ConfigFile};
 use crate::env::{Env, LOGIN_VAR, PASSWORD_VAR};
 use crate::exit::FailureKind;
 use crate::failure::Failure;
@@ -61,6 +61,12 @@ pub fn resolve(shell: &Shell) -> Result<Credentials, Failure> {
         return Ok(credentials);
     }
     let (_, config, name) = ConfigFile::open(shell)?;
+    of_profile(&config, name)
+}
+
+/// The credentials profile `name` of the config file holds, or a credentials failure
+/// (exit 3) that says how to provide them.
+pub fn of_profile(config: &Config, name: String) -> Result<Credentials, Failure> {
     match config
         .profiles
         .get(&name)
@@ -101,21 +107,14 @@ fn missing(profile: &str) -> Failure {
 
 /// A client for the API with the credentials of this run.
 pub fn client(shell: &Shell) -> Result<Client, Failure> {
-    client_for(shell, shell.options().sandbox)
+    connect(shell, resolve(shell)?, shell.options().sandbox)
 }
 
-/// A client for the API with the credentials of this run, for the sandbox when `sandbox`
-/// says so and the production host otherwise, whatever `--sandbox` says: a run collects
-/// its results where it posted its tasks.
-pub fn client_for(shell: &Shell, sandbox: bool) -> Result<Client, Failure> {
-    let credentials = resolve(shell)?;
-    let host = if sandbox {
-        Host::Sandbox
-    } else {
-        Host::Production
-    };
+/// A client for the API with these credentials, for the sandbox when `sandbox` says so and
+/// the production host otherwise, whatever `--sandbox` says: a run collects its results
+/// where it posted its tasks.
+pub fn connect(shell: &Shell, credentials: Credentials, sandbox: bool) -> Result<Client, Failure> {
     Ok(shell
-        .client(credentials.login, credentials.password)
-        .host(host)
+        .client_for(sandbox, credentials.login, credentials.password)
         .build()?)
 }

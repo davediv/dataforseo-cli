@@ -17,6 +17,7 @@ use dataforseo_cli::env::Env;
 use dataforseo_cli::ledger::{Ledger, Run};
 use dataforseo_cli::run;
 use dataforseo_cli::shell::Io;
+use dataforseo_client::RetryPolicy;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use wiremock::matchers::{any, method, path};
@@ -39,9 +40,14 @@ login = "work@example.com"
 password = "work-pw"
 "#;
 
-/// The wait before the first retry of a failed request in every test, in place of the
-/// client's second, so that a failure the client retries takes no time.
-pub const RETRY_DELAY: Duration = Duration::from_millis(1);
+/// How every test retries a failed request: as often as `dfs` does, 1 ms apart in place
+/// of the client's second, so that a failure the client retries takes no time.
+pub fn fast_retries() -> RetryPolicy {
+    RetryPolicy::new(
+        RetryPolicy::default().max_retries(),
+        Duration::from_millis(1),
+    )
+}
 
 /// How often a test's `dfs` asks for the results of queued tasks.
 pub const POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -134,6 +140,11 @@ impl Dfs {
             .var("DATAFORSEO_PASSWORD", PASSWORD)
     }
 
+    /// A `dfs` signed in by the environment that sends every request to this server.
+    pub fn signed_in_at(server: &MockServer) -> Self {
+        Self::new().signed_in_by_env().server(server)
+    }
+
     /// Sends every request to this server.
     pub fn server(mut self, server: &MockServer) -> Self {
         self.base_url = Some(server.uri());
@@ -186,16 +197,16 @@ impl Dfs {
         ran
     }
 
-    /// Runs `dfs` with these arguments. A failed request is retried as often as `dfs`
-    /// retries it, [`RETRY_DELAY`] apart, and queued tasks are asked for every
-    /// [`POLL_INTERVAL`]. Runs go to [`Dfs::ledger_dir`].
+    /// Runs `dfs` with these arguments. A failed request is retried as [`fast_retries`]
+    /// says, and queued tasks are asked for every [`POLL_INTERVAL`]. Runs go to
+    /// [`Dfs::ledger_dir`].
     pub fn run(&self, arguments: &[&str]) -> Ran {
         let stdout = Capture::default();
         let stderr = Capture::default();
         let mut env = Env::default()
             .with_config_dir(self.config.path())
             .with_ledger_dir(self.ledger_dir())
-            .with_retry_delay(RETRY_DELAY)
+            .with_retry_policy(fast_retries())
             .with_poll_interval(POLL_INTERVAL);
         for (name, value) in &self.vars {
             env = env.with_var(name, value.as_str());
@@ -239,6 +250,11 @@ impl Ran {
     /// The structured error on stderr. See [`json_error`].
     pub fn error(&self) -> Value {
         json_error(&self.stderr)
+    }
+
+    /// The structured error on the last line of stderr, below the lines a run notes.
+    pub fn last_error(&self) -> Value {
+        json_error(self.stderr.lines().last().unwrap_or_default())
     }
 }
 
@@ -314,7 +330,7 @@ pub fn tasks(tasks: &[(u32, &str, f64, Value)]) -> Value {
         .iter()
         .map(|(code, message, cost, result)| {
             json!({
-                "id": "12191545-1535-0216-0000-46b7d9f7e8f4",
+                "id": TASK_ID,
                 "status_code": code,
                 "status_message": message,
                 "time": "0.5 sec.",
@@ -378,7 +394,7 @@ pub fn not_found() -> ResponseTemplate {
 /// The trimmed response to a search that found nothing.
 pub fn no_results() -> Value {
     json!({
-        "id": "12191545-1535-0216-0000-46b7d9f7e8f4",
+        "id": TASK_ID,
         "status_code": 40102,
         "status_message": "No Search Results.",
     })
@@ -482,31 +498,29 @@ pub fn queued(code: u32) -> ResponseTemplate {
     ok(json!({"id": TASK_ID, "status_code": code, "status_message": "Task In Queue."}))
 }
 
-/// The trimmed result of the task: its service fields beside the fields of its result.
-pub fn ready() -> ResponseTemplate {
-    ok(json!({
-        "id": TASK_ID,
-        "status_code": 20000,
-        "status_message": "Ok.",
+/// The result of the task: two organic items for `rust cli`.
+fn result() -> Value {
+    json!({
         "keyword": "rust cli",
         "items_count": 2,
         "items": [
             {"type": "organic", "rank_absolute": 1, "url": "https://www.rust-lang.org/"},
             {"type": "organic", "rank_absolute": 2, "url": "https://rust-cli.github.io/book/"},
         ],
-    }))
+    })
+}
+
+/// The trimmed result of the task: its service fields beside the fields of its [`result`].
+pub fn ready() -> ResponseTemplate {
+    let mut answer = json!({"id": TASK_ID, "status_code": 20000, "status_message": "Ok."});
+    let fields = answer.as_object_mut().expect("an object");
+    fields.extend(result().as_object().expect("an object").clone());
+    ok(answer)
 }
 
 /// What `dfs` prints for [`ready`].
 pub fn printed_result() -> Value {
-    json!([{
-        "keyword": "rust cli",
-        "items_count": 2,
-        "items": [
-            {"type": "organic", "rank_absolute": 1, "url": "https://www.rust-lang.org/"},
-            {"type": "organic", "rank_absolute": 2, "url": "https://rust-cli.github.io/book/"},
-        ],
-    }])
+    json!([result()])
 }
 
 /// A server that takes task posts, answers `pending` for the first `polls` requests to

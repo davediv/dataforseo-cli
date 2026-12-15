@@ -6,6 +6,7 @@ use std::fmt::{self, Write as _};
 use serde_json::{Map, Value};
 
 use crate::exit::FailureKind;
+use crate::output::counted;
 
 /// Why a command failed.
 ///
@@ -81,6 +82,25 @@ impl Failure {
         self
     }
 
+    /// What `failed` of a call's `tasks` failing makes of the call, when this is the first
+    /// one's failure: this failure when every task failed, a partial failure otherwise.
+    pub fn of_tasks(self, failed: usize, tasks: usize) -> Self {
+        if failed == tasks {
+            return self;
+        }
+        let partial = Self::new(
+            FailureKind::PartialFailure,
+            format!(
+                "{failed} of {tasks} tasks failed; the first: {}",
+                self.message
+            ),
+        );
+        match self.api_code {
+            Some(code) => partial.with_api_code(code),
+            None => partial,
+        }
+    }
+
     /// The class of the failure.
     pub fn kind(&self) -> FailureKind {
         self.kind
@@ -154,7 +174,7 @@ impl From<&dataforseo_client::Error> for Failure {
             api_code: error.api_code(),
             message: error.message().to_owned(),
             hint: retries_hint(error),
-            retryable: error.is_retryable() || error.retries_exhausted(),
+            retryable: error.is_retryable(),
         }
     }
 }
@@ -164,17 +184,13 @@ fn retries_hint(error: &dataforseo_client::Error) -> Option<String> {
     if !error.retries_exhausted() {
         return None;
     }
-    let attempts = match error.attempts() {
-        1 => "1 attempt".to_owned(),
-        attempts => format!("{attempts} attempts"),
-    };
-    Some(if error.is_rate_limit() {
-        format!(
-            "DataForSEO's rate limit was still reached after {attempts}. Retrying later may help."
-        )
+    let attempts = counted(error.attempts() as usize, "attempt");
+    let what = if error.is_rate_limit() {
+        "DataForSEO's rate limit was still reached"
     } else {
-        format!("The request still failed after {attempts}. Retrying later may help.")
-    })
+        "The request still failed"
+    };
+    Some(format!("{what} after {attempts}. Retrying later may help."))
 }
 
 impl From<dataforseo_client::Error> for Failure {
