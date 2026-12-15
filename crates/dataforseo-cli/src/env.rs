@@ -34,8 +34,10 @@ const APP_DIR: &str = "dataforseo-cli";
 pub struct Env {
     vars: HashMap<String, String>,
     config_dir: Option<PathBuf>,
+    ledger_dir: Option<PathBuf>,
     base_url: Option<String>,
     retry_delay: Option<Duration>,
+    poll_interval: Option<Duration>,
 }
 
 impl Env {
@@ -44,7 +46,8 @@ impl Env {
     /// The config directory is [`CONFIG_DIR_VAR`] when it is set, and otherwise
     /// `dataforseo-cli` in the platform's per-user config directory: `$XDG_CONFIG_HOME` or
     /// `~/.config` on Linux, `~/Library/Application Support` on macOS, and the roaming
-    /// `AppData` folder on Windows.
+    /// `AppData` folder on Windows. The run ledger is in the platform's per-user state
+    /// directory (see [`crate::ledger::default_dir`]).
     pub fn from_process() -> Self {
         let vars = VARIABLES
             .iter()
@@ -57,8 +60,10 @@ impl Env {
         Self {
             vars,
             config_dir,
+            ledger_dir: crate::ledger::default_dir(),
             base_url: None,
             retry_delay: None,
+            poll_interval: None,
         }
     }
 
@@ -71,6 +76,12 @@ impl Env {
     /// Keeps the config file in this directory.
     pub fn with_config_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.config_dir = Some(dir.into());
+        self
+    }
+
+    /// Keeps the run ledger in this directory.
+    pub fn with_ledger_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.ledger_dir = Some(dir.into());
         self
     }
 
@@ -89,6 +100,14 @@ impl Env {
         self
     }
 
+    /// Asks for the results of queued tasks this often, in place of the usual interval, so
+    /// that a test of the task workflow takes no time. Only a test sets it: no variable of
+    /// the process does.
+    pub fn with_poll_interval(mut self, interval: Duration) -> Self {
+        self.poll_interval = Some(interval);
+        self
+    }
+
     /// The value of a variable, when it is set and not empty.
     pub fn var(&self, name: &str) -> Option<&str> {
         self.vars
@@ -102,6 +121,11 @@ impl Env {
         self.config_dir.as_deref()
     }
 
+    /// The directory of the run ledger, when one is known.
+    pub fn ledger_dir(&self) -> Option<&Path> {
+        self.ledger_dir.as_deref()
+    }
+
     /// The base URL that replaces the API host, when a test set one.
     pub fn base_url(&self) -> Option<&str> {
         self.base_url.as_deref()
@@ -110,5 +134,10 @@ impl Env {
     /// The wait before the first retry, when a test set one.
     pub fn retry_delay(&self) -> Option<Duration> {
         self.retry_delay
+    }
+
+    /// The interval between polls for queued tasks, when a test set one.
+    pub fn poll_interval(&self) -> Option<Duration> {
+        self.poll_interval
     }
 }

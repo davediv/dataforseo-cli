@@ -89,6 +89,14 @@ pub struct Run {
     pub id: String,
     /// The API path the run posts its tasks to, such as `serp/google/organic/task_post`.
     pub endpoint: String,
+    /// The task-result endpoint the run collects its results from, with its task id
+    /// placeholder, such as `serp/google/organic/task_get/advanced/{id}`. Empty when the run
+    /// has none recorded.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub results: String,
+    /// Whether the run's tasks went to DataForSEO's sandbox, which alone holds their results.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sandbox: bool,
     /// The tag every task of the run carries: the run id, unless the caller set another.
     #[serde(default)]
     pub tag: String,
@@ -161,6 +169,10 @@ pub struct TaskRecord {
     /// The last DataForSEO status code the task had, such as `20000` or `40601`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_code: Option<u32>,
+    /// The status message that came with the task's failure, such as
+    /// `Invalid Field: 'keyword'.`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
     /// What the task cost, in USD, when the API said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost: Option<f64>,
@@ -235,6 +247,7 @@ impl TaskRecord {
             inputs: inputs.into_iter().collect(),
             status: TaskStatus::Queued,
             status_code: None,
+            message: None,
             cost: None,
             other: Map::new(),
         }
@@ -297,6 +310,8 @@ impl Ledger {
                 .unwrap_or_else(|| id.clone()),
             id,
             endpoint: endpoint.into(),
+            results: String::new(),
+            sandbox: false,
             status: RunStatus::Posting,
             cost: 0.0,
             started_at,
@@ -557,6 +572,11 @@ fn modified_at(path: &Path) -> Option<u64> {
     modified.ok().map(unix_seconds)
 }
 
+/// Whether a flag is off, so that the record leaves it out. serde passes it by reference.
+fn is_false(flag: &bool) -> bool {
+    !*flag
+}
+
 /// Seconds since the Unix epoch. A time before it counts as the epoch.
 fn unix_seconds(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH)
@@ -784,6 +804,8 @@ mod tests {
         let mut run = Run {
             id: "r".to_owned(),
             endpoint: ENDPOINT.to_owned(),
+            results: String::new(),
+            sandbox: false,
             tag: "r".to_owned(),
             status: RunStatus::StoppedAtCostCap,
             cost: 0.0,

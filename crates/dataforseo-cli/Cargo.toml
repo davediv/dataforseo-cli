@@ -26,8 +26,9 @@ rpassword.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 strsim.workspace = true
-# One request at a time: the current-thread runtime is all a command needs.
-tokio = { workspace = true, features = ["rt"] }
+# The current-thread runtime is all a command needs; its timer bounds the wait for queued
+# tasks.
+tokio = { workspace = true, features = ["rt", "time"] }
 toml.workspace = true
 unicode-width.workspace = true
 

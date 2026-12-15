@@ -19,6 +19,7 @@ use dataforseo_client::{Client, ClientBuilder, Event, Host, RetryPolicy};
 use crate::cli::GlobalOptions;
 use crate::env::Env;
 use crate::failure::Failure;
+use crate::ledger::Ledger;
 
 /// The label of a failure on a colour terminal.
 const ERROR_STYLE: Style = Style::new()
@@ -258,9 +259,19 @@ impl Shell {
         self.reporter.warn(text);
     }
 
-    /// Prints a line for the reader on stderr, such as what a command did.
+    /// Prints a line for the reader on stderr, such as what a command did. See
+    /// [`Reporter::note`].
     pub fn note(&self, text: &str) {
-        self.reporter.line(text);
+        self.reporter.note(text);
+    }
+
+    /// The run ledger, opened (which prunes runs too old to collect). Fails when the
+    /// platform has no per-user state directory.
+    pub fn ledger(&self) -> Result<Ledger, Failure> {
+        let dir = self.env.ledger_dir().ok_or_else(|| {
+            Failure::unexpected("cannot find a state directory for this user, to keep runs in")
+        })?;
+        Ledger::open(dir)
     }
 
     /// Writes help or version text to stdout, styled only where stdout shows colour.
@@ -343,6 +354,11 @@ impl Reporter {
             let style = self.style(ERROR_STYLE);
             self.line(&format!("{style}error:{style:#} {failure}"));
         }
+    }
+
+    /// Prints a line for the reader, such as what a command did or is doing.
+    pub fn note(&self, text: &str) {
+        self.line(text);
     }
 
     /// Prints a warning: something the reader should know, that does not stop the command.

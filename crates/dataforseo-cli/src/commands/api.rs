@@ -12,23 +12,27 @@
 //! array. stderr carries one summary line with the status, the number of tasks and items,
 //! the actual cost when the response reports it, and the time taken. `--raw` prints the
 //! whole response instead, as the API sent it.
+//!
+//! A call to a task-post endpoint queues tasks. Without `--wait` it prints their ids and
+//! returns at once; with `--wait` it runs the whole Standard workflow (see
+//! [`crate::workflow`]): it records the run, waits for the tasks within the wait limit, and
+//! prints their results as a Live call prints its own.
 
 use std::fmt;
 use std::fs;
 use std::time::{Duration, Instant};
 
 use clap::{Args, ValueEnum};
-use dataforseo_client::catalogue::{Catalogue, Endpoint};
-use dataforseo_client::{
-    Error, Method, Response, Task, normalise_path, trimmed_path, untrimmed_path,
-};
-use serde_json::{Value, json};
+use dataforseo_client::catalogue::{Catalogue, Endpoint, Kind};
+use dataforseo_client::{Method, Response, Task, normalise_path, trimmed_path, untrimmed_path};
+use serde_json::{Map, Value, json};
 
 use crate::exit::FailureKind;
 use crate::failure::Failure;
 use crate::request::Request;
 use crate::shape::{Shape, ShapeArgs};
 use crate::shell::Shell;
+use crate::workflow::{self, Plan};
 use crate::{credentials, output, request, suggest};
 
 /// The flags of `dfs api`.
@@ -37,7 +41,8 @@ use crate::{credentials, output, request, suggest};
     dfs api serp/google/organic/live/advanced keyword=\"rust cli\" location_code=2840 language_code=en\n  \
     dfs api appendix/user_data\n  \
     dfs api serp/google/organic/live/advanced --data @tasks.json\n  \
-    dfs api serp/google/organic/live/advanced keyword=test --dry-run")]
+    dfs api serp/google/organic/live/advanced keyword=test --dry-run\n  \
+    dfs api serp/google/organic/task_post keyword=test location_code=2840 language_code=en --wait")]
 pub struct ApiArgs {
     /// The endpoint's path as the API docs write it, without /v3/, such as
     /// serp/google/organic/live/advanced
@@ -75,6 +80,25 @@ pub struct ApiArgs {
     #[arg(long)]
     pub dry_run: bool,
 
+    /// On a task_post endpoint, run the whole queued workflow: post the tasks, record the
+    /// run, wait for the tasks and print their results. The run id goes on stderr before
+    /// any waiting; at the wait limit the command prints what it collected and the command
+    /// that collects the rest, and exits 6. Without --wait, a task_post call prints the ids
+    /// of the tasks it queued
+    #[arg(long)]
+    pub wait: bool,
+
+    /// With --wait, the most seconds to wait, counted from the start of the command. The
+    /// wait-limit setting, 100 unless it is set, applies otherwise
+    #[arg(long, value_name = "SECONDS", requires = "wait",
+          value_parser = clap::value_parser!(u64).range(1..))]
+    pub wait_limit: Option<u64>,
+
+    /// With --wait, which results to collect, such as regular or html. The advanced results
+    /// are collected unless this names others
+    #[arg(long, value_name = "NAME", requires = "wait")]
+    pub result: Option<String>,
+
     #[command(flatten)]
     pub shape: ShapeArgs,
 }
@@ -100,12 +124,17 @@ impl From<MethodArg> for Method {
 
 /// Runs `dfs api`.
 pub fn execute(args: ApiArgs, shell: &mut Shell) -> Result<(), Failure> {
+    let started = Instant::now();
     let shape = Shape::new(&args.shape)?;
     // A path written with `.ai` asks for the trimmed response: the catalogue knows it
     // without the suffix.
     let (path, trimmed) = untrimmed_path(&args.path);
     let catalogue = Catalogue::embedded();
     let endpoint = catalogue.get(path);
+    let plan = args
+        .wait
+        .then(|| Plan::new(catalogue, endpoint, path, args.result.as_deref()))
+        .transpose()?;
     if endpoint.is_none() {
         shell.warn(&not_in_catalogue(catalogue, path));
     }
@@ -122,9 +151,16 @@ pub fn execute(args: ApiArgs, shell: &mut Shell) -> Result<(), Failure> {
     if args.dry_run {
         return dry_run(shell, &shape, &request);
     }
+    if let Some(plan) = plan {
+        let options = workflow::Options {
+            raw: args.raw,
+            full: args.full,
+            wait_limit: args.wait_limit,
+        };
+        return workflow::run(shell, &shape, plan, request, options, started);
+    }
 
     let client = credentials::client(shell)?;
-    let started = Instant::now();
     let sent = client.request(request.method, &request.path, request.body.as_ref());
     let response = shell.block_on(sent)??;
     let summary = Summary::of(&response, started.elapsed());
@@ -133,12 +169,15 @@ pub fn execute(args: ApiArgs, shell: &mut Shell) -> Result<(), Failure> {
     let failure = response
         .check()
         .err()
-        .map(|first| task_failure(&first, failed, tasks));
+        .map(|first| task_failure(Failure::from(&first), failed, tasks));
 
+    let queued = endpoint.is_some_and(|endpoint| endpoint.kind() == Kind::TaskPost);
     let printed = if args.raw {
         shape.print(shell, response.into_raw())
     } else if failed > 0 && failed == tasks {
         Ok(())
+    } else if queued {
+        shape.print(shell, task_ids(&response))
     } else {
         shape.print(shell, results(response))
     };
@@ -197,9 +236,9 @@ fn read_body(shell: &mut Shell, data: &str) -> Result<Value, Failure> {
 
 /// What failed tasks make of the call: the first task's failure when every task failed,
 /// a partial failure otherwise.
-fn task_failure(first: &Error, failed: usize, tasks: usize) -> Failure {
+pub(crate) fn task_failure(first: Failure, failed: usize, tasks: usize) -> Failure {
     if failed == tasks {
-        return Failure::from(first);
+        return first;
     }
     let partial = Failure::new(
         FailureKind::PartialFailure,
@@ -214,8 +253,21 @@ fn task_failure(first: &Error, failed: usize, tasks: usize) -> Failure {
     }
 }
 
+/// The tasks a task-post call queued: the id of each, and its tag when it has one.
+fn task_ids(response: &Response) -> Value {
+    let queued = response.successful_tasks().filter_map(|task| {
+        let mut queued = Map::new();
+        queued.insert("id".to_owned(), task.id()?.into());
+        if let Some(tag) = task.data().get("tag").filter(|tag| !tag.is_null()) {
+            queued.insert("tag".to_owned(), tag.clone());
+        }
+        Some(Value::Object(queued))
+    });
+    Value::Array(queued.collect())
+}
+
 /// The `result` of every task that did not fail, in one array.
-fn results(response: Response) -> Value {
+pub(crate) fn results(response: Response) -> Value {
     let mut results = Vec::new();
     for task in response.into_tasks().into_iter().filter(Task::is_success) {
         match task.into_result() {
@@ -250,12 +302,7 @@ impl<'a> Summary<'a> {
             status_message: response.status_message(),
             tasks: response.tasks().len(),
             failed: response.failed_tasks().count(),
-            items: response
-                .successful_tasks()
-                .filter_map(|task| task.result().as_array())
-                .flatten()
-                .map(output::rows_in)
-                .sum(),
+            items: items_in(response),
             cost: response.total_cost(),
             elapsed,
         }
@@ -283,8 +330,19 @@ impl fmt::Display for Summary<'_> {
     }
 }
 
+/// The rows the results of a response's successful tasks hold, as the row formats count
+/// them.
+pub(crate) fn items_in(response: &Response) -> usize {
+    response
+        .successful_tasks()
+        .filter_map(|task| task.result().as_array())
+        .flatten()
+        .map(output::rows_in)
+        .sum()
+}
+
 /// `count` and `noun`, plural unless the count is one: `1 task`, `0 items`.
-fn counted(count: usize, noun: &str) -> String {
+pub(crate) fn counted(count: usize, noun: &str) -> String {
     if count == 1 {
         format!("1 {noun}")
     } else {
@@ -293,7 +351,7 @@ fn counted(count: usize, noun: &str) -> String {
 }
 
 /// A cost in USD with up to six decimals and no trailing zeros: `0.002`, `0`.
-fn cost(usd: f64) -> String {
+pub(crate) fn cost(usd: f64) -> String {
     let text = format!("{usd:.6}");
     text.trim_end_matches('0').trim_end_matches('.').to_owned()
 }

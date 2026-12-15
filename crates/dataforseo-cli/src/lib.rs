@@ -23,6 +23,7 @@ mod request;
 pub mod shape;
 pub mod shell;
 mod suggest;
+mod workflow;
 
 use std::cell::Cell;
 use std::ffi::OsString;

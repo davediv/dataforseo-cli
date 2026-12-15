@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use dataforseo_cli::env::Env;
+use dataforseo_cli::ledger::{Ledger, Run};
 use dataforseo_cli::run;
 use dataforseo_cli::shell::Io;
 use serde_json::{Value, json};
@@ -41,6 +42,9 @@ password = "work-pw"
 /// The wait before the first retry of a failed request in every test, in place of the
 /// client's second, so that a failure the client retries takes no time.
 pub const RETRY_DELAY: Duration = Duration::from_millis(1);
+
+/// How often a test's `dfs` asks for the results of queued tasks.
+pub const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 pub const LOGIN: &str = "test-login@example.com";
 pub const PASSWORD: &str = "s3cret-T3st-Pa55";
@@ -157,6 +161,18 @@ impl Dfs {
         }
     }
 
+    /// The directory of the run ledger, inside the config directory.
+    pub fn ledger_dir(&self) -> PathBuf {
+        self.config.path().join("runs")
+    }
+
+    /// Every run the ledger holds, newest first.
+    pub fn runs(&self) -> Vec<Run> {
+        Ledger::open(self.ledger_dir())
+            .and_then(|ledger| ledger.list())
+            .expect("the ledger is read")
+    }
+
     /// The config file as TOML.
     pub fn config(&self) -> toml::Table {
         let text = std::fs::read_to_string(self.config_path()).expect("the config file exists");
@@ -171,13 +187,16 @@ impl Dfs {
     }
 
     /// Runs `dfs` with these arguments. A failed request is retried as often as `dfs`
-    /// retries it, [`RETRY_DELAY`] apart.
+    /// retries it, [`RETRY_DELAY`] apart, and queued tasks are asked for every
+    /// [`POLL_INTERVAL`]. Runs go to [`Dfs::ledger_dir`].
     pub fn run(&self, arguments: &[&str]) -> Ran {
         let stdout = Capture::default();
         let stderr = Capture::default();
         let mut env = Env::default()
             .with_config_dir(self.config.path())
-            .with_retry_delay(RETRY_DELAY);
+            .with_ledger_dir(self.ledger_dir())
+            .with_retry_delay(RETRY_DELAY)
+            .with_poll_interval(POLL_INTERVAL);
         for (name, value) in &self.vars {
             env = env.with_var(name, value.as_str());
         }
