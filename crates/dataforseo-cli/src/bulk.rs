@@ -22,18 +22,17 @@ use std::collections::HashSet;
 use std::fs;
 use std::time::Instant;
 
-use dataforseo_client::{Client, Response, Task};
+use dataforseo_client::{Client, Method, Response, Task};
 use serde_json::{Map, Value};
 use tokio::task::{JoinError, JoinSet};
 
 use crate::cli::Format;
-use crate::credentials;
 use crate::failure::Failure;
 use crate::ledger::{Ledger, NewRun, Run, RunStatus, TaskRecord, TaskStatus};
 use crate::output::{self, RowFormat, counted, items_in, summary_tail};
 use crate::shape::Shape;
 use crate::shell::{self, Shell};
-use crate::workflow;
+use crate::{credentials, lost, workflow};
 
 /// The most tasks one task post carries: the API's limit.
 pub const POST_BATCH: usize = 100;
@@ -297,6 +296,9 @@ pub struct Live {
     pub raw: bool,
     /// How many requests `--concurrency` sends at once.
     pub concurrency: Option<u32>,
+    /// Send a request whose reply was lost once more: a Live call leaves nothing behind on
+    /// the API's side (see [`crate::lost`]).
+    pub retry_lost: bool,
 }
 
 /// Sends a bulk run's tasks as Live requests, as many at once as the concurrency allows,
@@ -333,6 +335,7 @@ pub fn live(shell: &mut Shell, shape: &Shape, live: Live, started: Instant) -> R
         path: &live.path,
         raw: live.raw,
         concurrency: settings.concurrency,
+        retry_lost: live.retry_lost,
     };
     let mut sink = Sink::of_run(shell, shape, true);
     let sent = shell::block_on(sender.send(&mut run, live.tasks, &mut sink))??;
@@ -347,6 +350,7 @@ struct Sender<'a> {
     path: &'a str,
     raw: bool,
     concurrency: usize,
+    retry_lost: bool,
 }
 
 /// What sending a bulk run's tasks gave.
@@ -380,9 +384,15 @@ impl Sender<'_> {
                 };
                 let client = self.client.clone();
                 let path = self.path.to_owned();
+                let retry_lost = self.retry_lost;
                 sending.spawn(async move {
                     let body = Value::Array(vec![Value::Object(task)]);
-                    (input, client.post(&path, &body).await)
+                    let answer = if retry_lost {
+                        lost::send_live(&client, Method::Post, &path, Some(&body)).await
+                    } else {
+                        client.post(&path, &body).await
+                    };
+                    (input, answer)
                 });
             }
             let Some(joined) = sending.join_next().await else {

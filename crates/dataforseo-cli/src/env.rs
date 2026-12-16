@@ -1,6 +1,6 @@
 //! What `dfs` takes from the environment it runs in: the variables it reads, the directory
 //! of its config file and that of its run ledger, and the settings only a test changes
-//! (the API's address, the retry policy and the poll interval).
+//! (the API's address, the retry policy, the request timeout and the poll interval).
 //!
 //! [`Env::from_process`] reads the real process once. A test builds its own [`Env`], so
 //! that it never depends on, or changes, the environment of whoever runs it.
@@ -44,6 +44,7 @@ pub struct Env {
     ledger_dir: Option<PathBuf>,
     base_url: Option<String>,
     retry_policy: Option<RetryPolicy>,
+    request_timeout: Option<Duration>,
     poll_interval: Option<Duration>,
 }
 
@@ -76,6 +77,7 @@ impl Env {
                 .map(|dir| dir.join(APP_DIR).join(RUNS_DIR)),
             base_url: None,
             retry_policy: None,
+            request_timeout: None,
             poll_interval: None,
         }
     }
@@ -113,6 +115,14 @@ impl Env {
         self
     }
 
+    /// Gives up on a request after this long, in place of the client's two minutes, so that a
+    /// test of a reply that never comes takes no time. Only a test sets it: no variable of
+    /// the process does.
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = Some(timeout);
+        self
+    }
+
     /// Asks for the results of queued tasks this often, in place of the usual interval, so
     /// that a test of the task workflow takes no time. Only a test sets it: no variable of
     /// the process does.
@@ -147,6 +157,11 @@ impl Env {
     /// The retry policy that replaces the client's own, when a test set one.
     pub fn retry_policy(&self) -> Option<RetryPolicy> {
         self.retry_policy
+    }
+
+    /// The request timeout that replaces the client's own, when a test set one.
+    pub fn request_timeout(&self) -> Option<Duration> {
+        self.request_timeout
     }
 
     /// The interval between polls for queued tasks, when a test set one.

@@ -38,7 +38,7 @@ use crate::request::Request;
 use crate::shape::{Shape, ShapeArgs};
 use crate::shell::Shell;
 use crate::workflow::{self, Options, Plan, Tasks};
-use crate::{credentials, output, request, suggest};
+use crate::{credentials, lost, output, request, suggest};
 
 /// The flags of `dfs api`.
 #[derive(Debug, Args)]
@@ -153,6 +153,7 @@ pub fn execute(args: ApiArgs, shell: &mut Shell) -> Result<(), Failure> {
     let catalogue = Catalogue::embedded();
     let endpoint = catalogue.get(path);
     let queued = endpoint.is_some_and(|endpoint| endpoint.kind() == Kind::TaskPost);
+    let live = endpoint.is_some_and(|endpoint| endpoint.kind() == Kind::Live);
     // `--input` on a task-post endpoint runs the workflow as `--wait` does.
     let plan = (args.wait || (queued && args.input.is_some()))
         .then(|| Plan::new(catalogue, path, args.result.as_deref()))
@@ -192,6 +193,7 @@ pub fn execute(args: ApiArgs, shell: &mut Shell) -> Result<(), Failure> {
                     tasks: tasks.tasks,
                     raw: args.raw,
                     concurrency: args.concurrency,
+                    retry_lost: live,
                 };
                 bulk::live(shell, &shape, live, started)
             }
@@ -206,8 +208,15 @@ pub fn execute(args: ApiArgs, shell: &mut Shell) -> Result<(), Failure> {
     }
 
     let client = credentials::client(shell)?;
-    let sent = client.request(request.method, &request.path, request.body.as_ref());
-    let response = shell.block_on(sent)??;
+    let body = request.body.as_ref();
+    let response = shell.block_on(async {
+        if live {
+            // A Live call that got no reply left nothing behind on the API's side.
+            lost::send_live(&client, request.method, &request.path, body).await
+        } else {
+            client.request(request.method, &request.path, body).await
+        }
+    })??;
     // The summary line, such as `20000 Ok. · 1 task · 100 items · 0.002 USD · 1.24 s`.
     let tasks = response.tasks().len();
     let failed = response.failed_tasks().count();

@@ -12,6 +12,7 @@
 
 mod bulk;
 pub mod cli;
+mod clock;
 pub mod commands;
 mod config;
 mod credentials;
@@ -20,6 +21,7 @@ pub mod exit;
 pub mod failure;
 mod files;
 pub mod ledger;
+mod lost;
 mod output;
 mod request;
 pub mod shape;

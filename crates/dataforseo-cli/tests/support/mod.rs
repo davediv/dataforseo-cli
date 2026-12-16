@@ -97,6 +97,7 @@ pub struct Dfs {
     config: TempDir,
     vars: Vec<(String, String)>,
     base_url: Option<String>,
+    timeout: Option<Duration>,
     stdin: Vec<u8>,
     terminal: bool,
     coloured: bool,
@@ -109,6 +110,7 @@ impl Dfs {
             config: TempDir::new().expect("a temporary directory"),
             vars: Vec::new(),
             base_url: None,
+            timeout: None,
             stdin: Vec::new(),
             terminal: false,
             coloured: false,
@@ -148,6 +150,12 @@ impl Dfs {
     /// Sends every request to this server.
     pub fn server(mut self, server: &MockServer) -> Self {
         self.base_url = Some(server.uri());
+        self
+    }
+
+    /// Gives up on a request that has no answer after this long.
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
         self
     }
 
@@ -213,6 +221,9 @@ impl Dfs {
         }
         if let Some(url) = &self.base_url {
             env = env.with_base_url(url.as_str());
+        }
+        if let Some(timeout) = self.timeout {
+            env = env.with_request_timeout(timeout);
         }
         let io = Io {
             stdin: Box::new(Cursor::new(self.stdin.clone())),

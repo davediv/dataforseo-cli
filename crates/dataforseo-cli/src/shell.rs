@@ -314,6 +314,9 @@ impl Shell {
         if let Some(policy) = self.env.retry_policy() {
             builder = builder.retry_policy(policy);
         }
+        if let Some(timeout) = self.env.request_timeout() {
+            builder = builder.timeout(timeout);
+        }
         if !self.options.verbose {
             return builder;
         }

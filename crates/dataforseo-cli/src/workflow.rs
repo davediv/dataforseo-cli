@@ -22,10 +22,11 @@
 //! `dfs runs resume` collects a recorded run the same way, without posting: it fetches every
 //! result again, those printed before included, from the host the run posted to.
 
-use std::time::{Duration, Instant as StdInstant};
+use std::collections::HashSet;
+use std::time::{Duration, Instant as StdInstant, SystemTime};
 
 use dataforseo_client::catalogue::{Catalogue, Endpoint, Kind, placeholder};
-use dataforseo_client::{Client, Error, ErrorKind, Response, Task, trimmed_path};
+use dataforseo_client::{Client, Error, Response, Task, trimmed_path};
 use serde_json::{Map, Value};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until, timeout_at};
@@ -37,6 +38,7 @@ use crate::env::PROFILE_VAR;
 use crate::exit::FailureKind;
 use crate::failure::Failure;
 use crate::ledger::{Ledger, NewRun, Run, RunStatus, TaskRecord, TaskStatus};
+use crate::lost;
 use crate::output::{self, counted, items_in, results, summary_tail};
 use crate::shape::Shape;
 use crate::shell::{self, Reporter, Shell};
@@ -251,6 +253,7 @@ pub fn run(
         ledger: &ledger,
         reporter: shell.reporter(),
         path: plan.post.path(),
+        task_list: lost::task_list_of(plan.post),
         resume: resume_hint(shell, &run.id),
     };
     let collector = Collector::new(shell, &client, &ledger, options, settings, started);
@@ -393,6 +396,8 @@ struct Poster<'a> {
     reporter: Reporter,
     /// The task-post endpoint.
     path: &'a str,
+    /// The task list of the endpoint's family, which the lost-reply check reads.
+    task_list: Option<&'static Endpoint>,
     /// The hint that names the command that collects the run again.
     resume: String,
 }
@@ -401,28 +406,19 @@ impl Poster<'_> {
     /// Posts `tasks`, [`POST_BATCH`] to a request, and records in the run each task the API
     /// accepted, which input it covers, and what it cost.
     ///
-    /// A post that fails stops the posting. When no task was posted before it, see
-    /// [`Poster::unposted`]; otherwise the run is kept with the tasks it has, to be collected
-    /// by a resume. When the API accepted no task at all there is nothing to collect: the run
-    /// is deleted, and the first task's failure returned.
+    /// A post that fails stops the posting; a post that got no reply first goes through the
+    /// lost-reply check ([`Poster::post_batch`]). When no task was posted before the failure,
+    /// the run is deleted; otherwise it is kept with the tasks it has, to be collected by a
+    /// resume. When the API accepted no task at all there is nothing to collect: the run is
+    /// deleted, and the first task's failure returned.
     async fn post(&self, run: &mut Run, tasks: Vec<Map<String, Value>>) -> Result<(), Failure> {
         let mut first_failure = None;
         let mut offset = 0;
         for batch in batches(tasks, POST_BATCH) {
             let count = batch.len();
-            let body = Value::Array(batch.into_iter().map(Value::Object).collect());
-            let response = match self.client.post(self.path, &body).await {
-                Ok(response) => response,
-                Err(error) if run.tasks.is_empty() => return Err(self.unposted(run, &error)),
-                Err(error) => {
-                    self.ledger.save(run)?;
-                    return Err(Failure::from(&error).with_hint(self.resume.clone()));
-                }
-            };
-            if first_failure.is_none() {
-                first_failure = response.check().err();
-            }
-            record_posted(run, offset, &response);
+            let positions = (offset..offset + count).collect();
+            let failure = self.post_batch(run, positions, batch).await?;
+            first_failure = first_failure.or(failure);
             offset += count;
             self.ledger.save(run)?;
         }
@@ -442,19 +438,142 @@ impl Poster<'_> {
         self.ledger.save(run)
     }
 
-    /// What becomes of the run when its first post failed. A request that went out and got
-    /// no reply may have reached the API, so its run is kept, with a warning naming its tag;
-    /// any other failure posted nothing, and its run is deleted.
-    fn unposted(&self, run: &Run, error: &Error) -> Failure {
-        if error.kind() == ErrorKind::Network && !error.is_connect_failure() {
+    /// Posts one batch, whose tasks cover the inputs at `positions`, and records the tasks
+    /// the API made. Returns the first task failure of the answer, if any.
+    ///
+    /// When the reply is lost, the tasks the task list holds for the batch are recorded as
+    /// posted, and only the others are posted again, once (see [`crate::lost`]).
+    async fn post_batch(
+        &self,
+        run: &mut Run,
+        mut positions: Vec<usize>,
+        mut batch: Vec<Map<String, Value>>,
+    ) -> Result<Option<Error>, Failure> {
+        let mut posted_again = false;
+        loop {
+            let since = SystemTime::now();
+            let body = Value::Array(batch.iter().cloned().map(Value::Object).collect());
+            let error = match self.client.post(self.path, &body).await {
+                Ok(response) => {
+                    record_posted(run, &positions, &response);
+                    return Ok(response.check().err());
+                }
+                Err(error) => error,
+            };
+            if !lost::is_lost_reply(&error) {
+                return Err(self.unposted(run, &error));
+            }
+            let missing = self.look_up(run, &positions, &batch, since).await?;
+            if missing.is_empty() {
+                return Ok(None);
+            }
+            if posted_again {
+                return Err(self.unresolved(
+                    run,
+                    &format!(
+                        "posting {} again got no reply either",
+                        counted(missing.len(), "task")
+                    ),
+                ));
+            }
+            posted_again = true;
+            positions = missing.iter().map(|&at| positions[at]).collect();
+            batch = missing.iter().map(|&at| batch[at].clone()).collect();
             self.reporter.warn(&format!(
-                "run {} is kept: its tasks may have reached the API without a reply, tagged {}",
-                run.id, run.tag
+                "run {}: posting again the {} the API did not make",
+                run.id,
+                counted(batch.len(), "task")
             ));
-        } else if let Err(unrecorded) = self.ledger.delete(&run.id) {
+        }
+    }
+
+    /// Records in the run the tasks the task list holds for a batch whose reply was lost,
+    /// and returns the positions in the batch of those it does not hold, which may be
+    /// posted again. `since` is when the batch was posted.
+    ///
+    /// When the task list cannot be read, or what it holds cannot be told apart, nothing may
+    /// be posted again: the failure (exit 8) names the run, to be inspected or resumed.
+    async fn look_up(
+        &self,
+        run: &mut Run,
+        positions: &[usize],
+        batch: &[Map<String, Value>],
+        since: SystemTime,
+    ) -> Result<Vec<usize>, Failure> {
+        self.reporter.warn(&format!(
+            "run {}: a post of {} got no reply; looking its tasks up in the task list before \
+             posting again",
+            run.id,
+            counted(batch.len(), "task")
+        ));
+        let Some(task_list) = self.task_list else {
+            return Err(self.unresolved(run, "the endpoint's family has no task list to look in"));
+        };
+        let listed = match lost::tagged(self.client, task_list.path(), &run.tag, since).await {
+            Ok(listed) => listed,
+            Err(error) => {
+                let reason = format!("the task list cannot be read: {}", error.message());
+                return Err(self.unresolved(run, &reason));
+            }
+        };
+        let known: HashSet<&str> = run.tasks.iter().map(|task| task.id.as_str()).collect();
+        let listed = listed
+            .into_iter()
+            .filter(|found| !known.contains(found.id.as_str()))
+            .collect();
+        let Some(found) = lost::match_batch(batch, listed, run.tag == run.id) else {
+            return Err(self.unresolved(
+                run,
+                "the tasks the task list holds for its tag cannot be told apart",
+            ));
+        };
+        for (at, listed) in found.adopted {
+            let mut record = TaskRecord::queued(listed.id, [positions[at]]);
+            record.cost = listed.cost;
+            run.cost += listed.cost.unwrap_or_default();
+            run.tasks.push(record);
+        }
+        self.ledger.save(run)?;
+        Ok(found.missing)
+    }
+
+    /// The failure of a post that failed for a reason other than a lost reply. When the run
+    /// has no task yet, nothing was posted, and it is deleted; otherwise it is kept, to be
+    /// collected by a resume.
+    fn unposted(&self, run: &mut Run, error: &Error) -> Failure {
+        let failure = Failure::from(error);
+        if run.tasks.is_empty() {
+            if let Err(unrecorded) = self.ledger.delete(&run.id) {
+                self.reporter.warn(unrecorded.message());
+            }
+            return failure;
+        }
+        if let Err(unrecorded) = self.ledger.save(run) {
             self.reporter.warn(unrecorded.message());
         }
-        Failure::from(error)
+        failure.with_hint(self.resume.clone())
+    }
+
+    /// The failure of a post whose reply was lost when the lost-reply check cannot tell what
+    /// the API made, for `reason`: nothing is posted again, and the run is kept as it is.
+    fn unresolved(&self, run: &mut Run, reason: &str) -> Failure {
+        if let Err(unrecorded) = self.ledger.save(run) {
+            self.reporter.warn(unrecorded.message());
+        }
+        Failure::new(
+            FailureKind::Network,
+            format!(
+                "run {}: a post got no reply and {reason}, so nothing is posted again: no task \
+                 is paid for twice",
+                run.id
+            ),
+        )
+        .with_hint(format!(
+            "See what the run holds with `dfs runs show {id}`, and collect the tasks it posted \
+             with `dfs runs resume {id}`. Any task the API made for it carries tag {tag}.",
+            id = run.id,
+            tag = run.tag
+        ))
     }
 }
 
@@ -469,11 +588,11 @@ fn batches<T>(items: Vec<T>, size: usize) -> Vec<Vec<T>> {
 }
 
 /// Records in the run the tasks one post created, and what they cost. The post's tasks
-/// cover the inputs from `offset` on, one each, in order.
-fn record_posted(run: &mut Run, offset: usize, response: &Response) {
-    for (position, task) in response.tasks().iter().enumerate() {
+/// cover the inputs at `positions`, one each, in order.
+fn record_posted(run: &mut Run, positions: &[usize], response: &Response) {
+    for (&input, task) in positions.iter().zip(response.tasks()) {
         let Some(id) = task.id() else { continue };
-        let mut record = TaskRecord::queued(id, [offset + position]);
+        let mut record = TaskRecord::queued(id, [input]);
         record.status_code = task.status_code();
         record.cost = task.cost();
         if let Some(error) = task.error() {
