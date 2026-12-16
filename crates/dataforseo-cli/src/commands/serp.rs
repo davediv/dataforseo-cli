@@ -2,7 +2,8 @@
 //!
 //! `organic` returns the organic results of Google, Bing or Yahoo for a query as compact
 //! rows: rank, type, title, URL, domain and description. `maps` returns Google Maps places,
-//! and `news` Google News articles.
+//! `news` Google News articles, `ai-mode` Google's AI Mode answer with the sources it
+//! cites, and `autocomplete` the suggestions of Google's search box.
 
 use clap::{Args, Subcommand, ValueEnum};
 use serde_json::{Map, Value};
@@ -40,6 +41,8 @@ const fn organic_on(endpoint: &'static str, queue: &'static str) -> Spec {
         endpoint,
         queue: Some(queue),
         input: "keyword",
+        answer: None,
+        rows_in: None,
         fields: ORGANIC_FIELDS,
         examples: ORGANIC_EXAMPLES,
     }
@@ -125,6 +128,8 @@ pub static MAPS: Spec = Spec {
     endpoint: "serp/google/maps/live/advanced",
     queue: Some("serp/google/maps/task_post"),
     input: "keyword",
+    answer: None,
+    rows_in: None,
     fields: &[
         Field {
             name: "rank",
@@ -182,6 +187,8 @@ pub static NEWS: Spec = Spec {
     endpoint: "serp/google/news/live/advanced",
     queue: Some("serp/google/news/task_post"),
     input: "keyword",
+    answer: None,
+    rows_in: None,
     fields: &[
         Field {
             name: "rank",
@@ -226,6 +233,78 @@ pub static NEWS: Spec = Spec {
     ],
 };
 
+/// `dfs serp ai-mode`.
+pub static AI_MODE: Spec = Spec {
+    name: "serp ai-mode",
+    about: "Google's AI Mode answer to a query, as text, with the sources it cites: \
+            position, title, source, domain and URL",
+    endpoint: "serp/google/ai_mode/live/advanced",
+    queue: Some("serp/google/ai_mode/task_post"),
+    input: "keyword",
+    answer: Some("markdown"),
+    rows_in: Some("references"),
+    fields: &[
+        Field {
+            name: "position",
+            from: "position",
+            about: "the source's place among those the answer cites, from 1",
+        },
+        Field {
+            name: "title",
+            from: "title",
+            about: "the title of the cited page",
+        },
+        Field {
+            name: "source",
+            from: "source",
+            about: "the site or publication, such as Wikipedia",
+        },
+        Field {
+            name: "domain",
+            from: "domain",
+            about: "the cited page's domain",
+        },
+        Field {
+            name: "url",
+            from: "url",
+            about: "the cited page's URL",
+        },
+    ],
+    examples: &[
+        "serp ai-mode \"what is rust\" --location 2840 --language en",
+        "serp ai-mode \"best espresso grinder\" --location 2826 --language en --jq .answer",
+        "serp ai-mode --input questions.txt --location 2840 --language en > answers.ndjson",
+    ],
+};
+
+/// `dfs serp autocomplete`.
+pub static AUTOCOMPLETE: Spec = Spec {
+    name: "serp autocomplete",
+    about: "The suggestions Google's search box offers for a query: rank and suggestion",
+    endpoint: "serp/google/autocomplete/live/advanced",
+    queue: Some("serp/google/autocomplete/task_post"),
+    input: "keyword",
+    answer: None,
+    rows_in: None,
+    fields: &[
+        Field {
+            name: "rank",
+            from: "rank_absolute",
+            about: "position in the list of suggestions, from 1",
+        },
+        Field {
+            name: "suggestion",
+            from: "suggestion",
+            about: "the suggested search",
+        },
+    ],
+    examples: &[
+        "serp autocomplete \"rust\" --location 2840 --language en",
+        "serp autocomplete \"how to\" --location 2826 --language en --format csv",
+        "serp autocomplete --input seeds.txt --location 2840 --language en > suggestions.ndjson",
+    ],
+};
+
 /// What `dfs serp` does.
 #[derive(Debug, Subcommand)]
 pub enum SerpCommand {
@@ -235,6 +314,10 @@ pub enum SerpCommand {
     Maps(MapsArgs),
     #[command(about = NEWS.about, after_help = NEWS.help())]
     News(NewsArgs),
+    #[command(about = AI_MODE.about, after_help = AI_MODE.help())]
+    AiMode(AiModeArgs),
+    #[command(about = AUTOCOMPLETE.about, after_help = AUTOCOMPLETE.help())]
+    Autocomplete(AutocompleteArgs),
 }
 
 /// The query of a search, which `--input` replaces with many.
@@ -314,6 +397,36 @@ pub struct NewsArgs {
     pub call: CallArgs,
 }
 
+/// The flags of `dfs serp ai-mode`.
+#[derive(Debug, Args)]
+pub struct AiModeArgs {
+    #[command(flatten)]
+    pub query: QueryArg,
+
+    #[command(flatten)]
+    pub geo: GeoArgs,
+
+    /// The device to search from, desktop by default
+    #[arg(long, value_enum, value_name = "DEVICE")]
+    pub device: Option<Device>,
+
+    #[command(flatten)]
+    pub call: CallArgs,
+}
+
+/// The flags of `dfs serp autocomplete`.
+#[derive(Debug, Args)]
+pub struct AutocompleteArgs {
+    #[command(flatten)]
+    pub query: QueryArg,
+
+    #[command(flatten)]
+    pub geo: GeoArgs,
+
+    #[command(flatten)]
+    pub call: CallArgs,
+}
+
 /// A device a search is made from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Device {
@@ -352,6 +465,14 @@ pub fn execute(command: SerpCommand, shell: &mut Shell) -> Result<(), Failure> {
         SerpCommand::News(args) => {
             let extra = depth_and_device(args.depth, None);
             Search::on_google(&NEWS, &args.query, &args.geo, &args.call).run(shell, extra)
+        }
+        SerpCommand::AiMode(args) => {
+            let extra = depth_and_device(None, args.device);
+            Search::on_google(&AI_MODE, &args.query, &args.geo, &args.call).run(shell, extra)
+        }
+        SerpCommand::Autocomplete(args) => {
+            Search::on_google(&AUTOCOMPLETE, &args.query, &args.geo, &args.call)
+                .run(shell, Map::new())
         }
     }
 }

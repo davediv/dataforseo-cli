@@ -62,6 +62,11 @@ impl Shape {
         } else {
             Value::Array(select(value, &self.fields))
         };
+        self.filter(value)
+    }
+
+    /// The outputs of the `--jq` filter for `value`, or the value itself without one.
+    pub fn filter(&self, value: Value) -> Result<Vec<Value>, Failure> {
         match &self.jq {
             Some(jq) => jq.run(value),
             None => Ok(vec![value]),

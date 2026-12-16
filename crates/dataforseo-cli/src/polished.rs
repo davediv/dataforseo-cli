@@ -45,7 +45,13 @@ use crate::workflow::{self, Options, Plan, Tasks};
 use crate::{credentials, lost};
 
 /// Every polished command.
-pub static COMMANDS: &[&Spec] = &[&serp::ORGANIC, &serp::MAPS, &serp::NEWS];
+pub static COMMANDS: &[&Spec] = &[
+    &serp::ORGANIC,
+    &serp::MAPS,
+    &serp::NEWS,
+    &serp::AI_MODE,
+    &serp::AUTOCOMPLETE,
+];
 
 /// What a polished command is.
 #[derive(Debug)]
@@ -60,6 +66,12 @@ pub struct Spec {
     pub queue: Option<&'static str>,
     /// The field of the task the query, or each line of `--input`, fills, such as `keyword`.
     pub input: &'static str,
+    /// The dotted path of the answer text in an item, for a command whose result is an
+    /// answer with its sources, such as AI Mode's. See [`print_result`].
+    pub answer: Option<&'static str>,
+    /// The list in each item whose entries are the rows, such as `references`, numbered from
+    /// 1 under `position`. The items themselves are the rows when this is `None`.
+    pub rows_in: Option<&'static str>,
     /// The fields of its compact rows, in order.
     pub fields: &'static [Field],
     /// Commands its help shows, each without `dfs`.
@@ -107,6 +119,48 @@ impl Spec {
         task.get(self.input)
             .cloned()
             .unwrap_or_else(|| task.clone())
+    }
+
+    /// The compact rows of a result's items (see [`Spec::rows_in`]).
+    pub fn compact_rows(&self, items: &[Value]) -> Vec<Value> {
+        let Some(list) = self.rows_in else {
+            return items.iter().map(|item| self.compact(item)).collect();
+        };
+        items
+            .iter()
+            .filter_map(|item| dotted(item, list)?.as_array())
+            .flatten()
+            .enumerate()
+            .map(|(index, entry)| {
+                let mut entry = entry.clone();
+                if let Value::Object(fields) = &mut entry {
+                    fields.insert("position".to_owned(), (index + 1).into());
+                }
+                self.compact(&entry)
+            })
+            .collect()
+    }
+
+    /// The answer text of a result's items, for a command that has one: the first item's.
+    pub fn answer_of(&self, items: &[Value]) -> Option<Value> {
+        let path = self.answer?;
+        items
+            .iter()
+            .find_map(|item| dotted(item, path).filter(|answer| !answer.is_null()))
+            .cloned()
+    }
+
+    /// What one task's result is in a bulk run: its compact rows, or for a command with an
+    /// answer one object with the answer and its rows as `sources`.
+    pub fn compact_task(&self, items: &[Value]) -> Vec<Value> {
+        if self.answer.is_some() {
+            vec![json!({
+                "answer": self.answer_of(items),
+                "sources": self.compact_rows(items),
+            })]
+        } else {
+            self.compact_rows(items)
+        }
     }
 
     /// The compact row of one item: each field's value, null where the item has none.
@@ -419,11 +473,75 @@ fn call(
         shape.print(shell, Value::Array(output::results(response)))
     } else {
         let items = output::rows(Value::Array(output::results(response)));
-        let rows = items.iter().map(|item| spec.compact(item)).collect();
-        print_compact(shell, shape, rows, &spec.columns())
+        print_result(shell, shape, spec, &items)
     };
     shell.note(&summary);
     output::conclude(shell, failure, printed)
+}
+
+/// Prints the items of a single call in a command's compact form: its rows as
+/// [`print_compact`] does, or for a command with an answer, the answer and its rows.
+///
+/// An answer prints on a terminal as its text, then a table of its rows; as JSON, as one
+/// object, `{"answer": …, "sources": […]}`, which `--jq` filters. A row format prints the
+/// rows alone, with a note that the answer is left out. A result with no answer prints as
+/// `{"answer": null, "sources": []}`, and as nothing on a terminal.
+pub fn print_result(
+    shell: &mut Shell,
+    shape: &Shape,
+    spec: &Spec,
+    items: &[Value],
+) -> Result<(), Failure> {
+    let rows = spec.compact_rows(items);
+    if spec.answer.is_none() {
+        return print_compact(shell, shape, rows, &spec.columns());
+    }
+    let answer = spec.answer_of(items);
+    let rows: Vec<Value> = rows.into_iter().map(|row| shape.keep(row)).collect();
+    let columns = shape
+        .columns()
+        .map_or_else(|| spec.columns(), <[String]>::to_vec);
+    if shell.readable() && !shape.has_jq() {
+        let mut text = answer
+            .as_ref()
+            .map(|answer| format!("{}\n", output::text_of(answer).trim_end()))
+            .unwrap_or_default();
+        if rows.is_empty() {
+            return if text.is_empty() {
+                Ok(())
+            } else {
+                shell.write_data(&text)
+            };
+        }
+        if !text.is_empty() {
+            text.push('\n');
+            shell.write_data(&text)?;
+        }
+        return output::print_rows(shell, RowFormat::Table, rows, Some(&columns));
+    }
+    match RowFormat::of(shell.options().format) {
+        Some(format) if !shape.has_jq() => {
+            if answer.is_some() {
+                shell.note(
+                    "The answer text is left out of this format: it prints as JSON, under \
+                     `answer`, and on a terminal.",
+                );
+            }
+            output::print_rows(shell, format, rows, Some(&columns))
+        }
+        format => {
+            let values = shape.filter(json!({"answer": answer, "sources": rows}))?;
+            match format {
+                None => values
+                    .iter()
+                    .try_for_each(|value| output::json(shell, value)),
+                Some(format) => {
+                    let rows = values.into_iter().flat_map(output::rows).collect();
+                    output::print_rows(shell, format, rows, None)
+                }
+            }
+        }
+    }
 }
 
 /// Prints compact rows: as a table on a terminal and as JSON otherwise, unless `--format`
@@ -484,6 +602,8 @@ mod tests {
         endpoint: "serp/google/ai_mode/live/advanced",
         queue: None,
         input: "keyword",
+        answer: None,
+        rows_in: None,
         fields: &[],
         examples: &[],
     };

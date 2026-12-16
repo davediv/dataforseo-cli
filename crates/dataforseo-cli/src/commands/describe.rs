@@ -68,6 +68,8 @@ fn described_command(spec: &Spec) -> Value {
         "description": spec.about,
         "endpoint": spec.endpoint,
         "queue": spec.queue,
+        "answer_from": spec.answer,
+        "rows_from": spec.rows_in,
         "kind": "command",
         "flags": spec.flags(),
         "fields": fields,
@@ -92,7 +94,17 @@ fn readable_command(spec: &Spec) -> String {
         }
         None => text.push_str(", in parallel requests with --input"),
     }
-    text.push_str(". It prints compact rows; --full prints the complete result.\n\nFlags:\n");
+    match (spec.answer, spec.rows_in) {
+        (Some(answer), Some(rows)) => {
+            let _ = write!(
+                text,
+                ". It prints the answer, from `{answer}`, and the entries of `{rows}` as compact \
+                 rows"
+            );
+        }
+        _ => text.push_str(". It prints compact rows"),
+    }
+    text.push_str("; --full prints the complete result.\n\nFlags:\n");
     for flag in spec.flags() {
         let mut name = flag["name"].as_str().unwrap_or_default().to_owned();
         if let (true, Some(value)) = (name.starts_with("--"), flag["value"].as_str()) {

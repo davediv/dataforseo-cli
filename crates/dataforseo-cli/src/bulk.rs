@@ -209,11 +209,12 @@ impl<'a> Sink<'a> {
             Some(spec) => spec.input_of(input),
             None => input.clone(),
         });
-        for row in output::rows(Value::Array(results)) {
-            let row = match self.compact {
-                Some(spec) => spec.compact(&row),
-                None => row,
-            };
+        let items = output::rows(Value::Array(results));
+        let rows = match self.compact {
+            Some(spec) => spec.compact_task(&items),
+            None => items,
+        };
+        for row in rows {
             let row = match &input {
                 Some(input) => with_input(input, row),
                 None => row,
@@ -274,11 +275,8 @@ impl<'a> Sink<'a> {
                 let whole = outputs.into_iter().flat_map(|(_, output)| output).collect();
                 match self.compact {
                     Some(spec) => {
-                        let rows = output::rows(Value::Array(whole))
-                            .iter()
-                            .map(|row| spec.compact(row))
-                            .collect();
-                        polished::print_compact(self.shell, self.shape, rows, &spec.columns())
+                        let items = output::rows(Value::Array(whole));
+                        polished::print_result(self.shell, self.shape, spec, &items)
                     }
                     None => self.shape.print(self.shell, Value::Array(whole)),
                 }
