@@ -6,6 +6,7 @@ pub mod api;
 pub mod auth;
 pub mod config;
 pub mod describe;
+pub mod geo;
 pub mod runs;
 pub mod search;
 
@@ -21,6 +22,8 @@ pub fn execute(command: Command, shell: &mut Shell) -> Result<(), Failure> {
         Command::Auth(command) => auth::execute(command, shell),
         Command::Config(command) => config::execute(command, shell),
         Command::Describe(args) => describe::execute(args, shell),
+        Command::Languages(args) => geo::execute(geo::List::Languages, args, shell),
+        Command::Locations(args) => geo::execute(geo::List::Locations, args, shell),
         Command::Runs(command) => runs::execute(command, shell),
         Command::Search(args) => search::execute(args, shell),
     }

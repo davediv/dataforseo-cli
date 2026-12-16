@@ -42,6 +42,7 @@ pub struct Env {
     vars: HashMap<String, String>,
     config_dir: Option<PathBuf>,
     ledger_dir: Option<PathBuf>,
+    cache_dir: Option<PathBuf>,
     base_url: Option<String>,
     retry_policy: Option<RetryPolicy>,
     request_timeout: Option<Duration>,
@@ -60,6 +61,10 @@ impl Env {
     /// which is `$XDG_STATE_HOME` or `~/.local/state` on Linux. macOS and Windows have no
     /// state directory, so the local data directory stands in for it: `~/Library/Application
     /// Support` on macOS and the local `AppData` folder on Windows.
+    ///
+    /// The cache of reference lists is `dataforseo-cli` in the platform's per-user cache
+    /// directory: `$XDG_CACHE_HOME` or `~/.cache` on Linux, `~/Library/Caches` on macOS, and
+    /// the local `AppData` folder on Windows.
     pub fn from_process() -> Self {
         let vars = VARIABLES
             .iter()
@@ -75,6 +80,7 @@ impl Env {
             ledger_dir: dirs::state_dir()
                 .or_else(dirs::data_local_dir)
                 .map(|dir| dir.join(APP_DIR).join(RUNS_DIR)),
+            cache_dir: dirs::cache_dir().map(|dir| dir.join(APP_DIR)),
             base_url: None,
             retry_policy: None,
             request_timeout: None,
@@ -97,6 +103,12 @@ impl Env {
     /// Keeps the run ledger in this directory.
     pub fn with_ledger_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.ledger_dir = Some(dir.into());
+        self
+    }
+
+    /// Keeps the cache of reference lists in this directory.
+    pub fn with_cache_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.cache_dir = Some(dir.into());
         self
     }
 
@@ -147,6 +159,11 @@ impl Env {
     /// The directory of the run ledger, when one is known.
     pub fn ledger_dir(&self) -> Option<&Path> {
         self.ledger_dir.as_deref()
+    }
+
+    /// The directory of the cache of reference lists, when one is known.
+    pub fn cache_dir(&self) -> Option<&Path> {
+        self.cache_dir.as_deref()
     }
 
     /// The base URL that replaces the API host, when a test set one.

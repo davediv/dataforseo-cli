@@ -8,6 +8,7 @@ use crate::commands::api::ApiArgs;
 use crate::commands::auth::AuthCommand;
 use crate::commands::config::ConfigCommand;
 use crate::commands::describe::DescribeArgs;
+use crate::commands::geo::LookupArgs;
 use crate::commands::runs::RunsCommand;
 use crate::commands::search::SearchArgs;
 
@@ -38,6 +39,14 @@ pub enum Command {
     Config(ConfigCommand),
     /// Show one endpoint's method, family, kind and parameters, offline
     Describe(DescribeArgs),
+    /// Find a language code by name, in a search engine's cached list of languages
+    #[command(after_help = "Examples:\n  dfs languages english\n  dfs languages de --engine bing")]
+    Languages(LookupArgs),
+    /// Find a location code by name, in a search engine's cached list of locations
+    #[command(
+        after_help = "Examples:\n  dfs locations jakarta\n  dfs locations \"united states\" --refresh"
+    )]
+    Locations(LookupArgs),
     /// List, show, resume and prune runs of queued tasks: resume collects a run's results
     /// again without posting or paying
     #[command(subcommand)]

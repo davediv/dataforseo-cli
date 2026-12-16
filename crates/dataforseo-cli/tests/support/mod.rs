@@ -153,6 +153,16 @@ impl Dfs {
         self
     }
 
+    /// Sends every request to a local port nothing listens on, as if the network were
+    /// down: each request fails to connect.
+    pub fn offline(mut self) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+        let port = listener.local_addr().expect("its address").port();
+        drop(listener);
+        self.base_url = Some(format!("http://127.0.0.1:{port}"));
+        self
+    }
+
     /// Gives up on a request that has no answer after this long.
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
@@ -185,6 +195,11 @@ impl Dfs {
         self.config.path().join("runs")
     }
 
+    /// Where the cache of reference lists is kept.
+    pub fn cache_dir(&self) -> PathBuf {
+        self.config.path().join("cache")
+    }
+
     /// Every run the ledger holds, newest first.
     pub fn runs(&self) -> Vec<Run> {
         Ledger::open(self.ledger_dir())
@@ -214,6 +229,7 @@ impl Dfs {
         let mut env = Env::default()
             .with_config_dir(self.config.path())
             .with_ledger_dir(self.ledger_dir())
+            .with_cache_dir(self.cache_dir())
             .with_retry_policy(fast_retries())
             .with_poll_interval(POLL_INTERVAL);
         for (name, value) in &self.vars {
