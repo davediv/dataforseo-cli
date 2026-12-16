@@ -45,7 +45,7 @@ use crate::workflow::{self, Options, Plan, Tasks};
 use crate::{credentials, lost};
 
 /// Every polished command.
-pub static COMMANDS: &[&Spec] = &[&serp::ORGANIC];
+pub static COMMANDS: &[&Spec] = &[&serp::ORGANIC, &serp::MAPS, &serp::NEWS];
 
 /// What a polished command is.
 #[derive(Debug)]

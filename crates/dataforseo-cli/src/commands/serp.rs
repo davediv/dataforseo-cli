@@ -1,9 +1,11 @@
 //! `dfs serp`: polished commands for search engine results pages (see [`crate::polished`]).
 //!
 //! `organic` returns the organic results of Google, Bing or Yahoo for a query as compact
-//! rows: rank, type, title, URL, domain and description.
+//! rows: rank, type, title, URL, domain and description. `maps` returns Google Maps places,
+//! and `news` Google News articles.
 
 use clap::{Args, Subcommand, ValueEnum};
+use serde_json::{Map, Value};
 
 use crate::failure::Failure;
 use crate::locale::GeoArgs;
@@ -115,16 +117,129 @@ impl OrganicEngine {
     }
 }
 
+/// `dfs serp maps`.
+pub static MAPS: Spec = Spec {
+    name: "serp maps",
+    about: "Google Maps places for a query: rank, title, rating, reviews, address, \
+            category, website and phone",
+    endpoint: "serp/google/maps/live/advanced",
+    queue: Some("serp/google/maps/task_post"),
+    input: "keyword",
+    fields: &[
+        Field {
+            name: "rank",
+            from: "rank_absolute",
+            about: "position in the list of places, from 1",
+        },
+        Field {
+            name: "title",
+            from: "title",
+            about: "the place's name",
+        },
+        Field {
+            name: "rating",
+            from: "rating.value",
+            about: "its average rating",
+        },
+        Field {
+            name: "reviews",
+            from: "rating.votes_count",
+            about: "how many reviews the rating is from",
+        },
+        Field {
+            name: "address",
+            from: "address",
+            about: "its address",
+        },
+        Field {
+            name: "category",
+            from: "category",
+            about: "its main category, such as Coffee shop",
+        },
+        Field {
+            name: "website",
+            from: "url",
+            about: "its website",
+        },
+        Field {
+            name: "phone",
+            from: "phone",
+            about: "its phone number",
+        },
+    ],
+    examples: &[
+        "serp maps \"coffee\" --location \"San Francisco,California,United States\" --language en",
+        "serp maps \"dentist\" --location 2826 --language en --depth 20 --fields title,rating,phone",
+        "serp maps --input places.txt --location 2840 --language en --format csv > places.csv",
+    ],
+};
+
+/// `dfs serp news`.
+pub static NEWS: Spec = Spec {
+    name: "serp news",
+    about: "Google News articles for a query: rank, title, source, domain, URL, publication \
+            time and snippet",
+    endpoint: "serp/google/news/live/advanced",
+    queue: Some("serp/google/news/task_post"),
+    input: "keyword",
+    fields: &[
+        Field {
+            name: "rank",
+            from: "rank_absolute",
+            about: "position among the articles, from 1",
+        },
+        Field {
+            name: "title",
+            from: "title",
+            about: "the article's headline",
+        },
+        Field {
+            name: "source",
+            from: "source",
+            about: "the publication, such as The Verge",
+        },
+        Field {
+            name: "domain",
+            from: "domain",
+            about: "the article's domain",
+        },
+        Field {
+            name: "url",
+            from: "url",
+            about: "the article's URL",
+        },
+        Field {
+            name: "published",
+            from: "timestamp",
+            about: "when it was published, in UTC, such as 2026-12-15 10:00:00 +00:00",
+        },
+        Field {
+            name: "snippet",
+            from: "snippet",
+            about: "the text shown under the headline",
+        },
+    ],
+    examples: &[
+        "serp news \"rust\" --location 2840 --language en",
+        "serp news \"interest rates\" --location 2826 --language en --depth 30 --format csv",
+        "serp news --input topics.txt --location 2840 --language en > articles.ndjson",
+    ],
+};
+
 /// What `dfs serp` does.
 #[derive(Debug, Subcommand)]
 pub enum SerpCommand {
     #[command(about = ORGANIC.about, after_help = ORGANIC.help())]
     Organic(OrganicArgs),
+    #[command(about = MAPS.about, after_help = MAPS.help())]
+    Maps(MapsArgs),
+    #[command(about = NEWS.about, after_help = NEWS.help())]
+    News(NewsArgs),
 }
 
-/// The flags of `dfs serp organic`.
+/// The query of a search, which `--input` replaces with many.
 #[derive(Debug, Args)]
-pub struct OrganicArgs {
+pub struct QueryArg {
     /// The search query. Leave it out to give many with --input
     #[arg(
         value_name = "QUERY",
@@ -132,6 +247,13 @@ pub struct OrganicArgs {
         conflicts_with = "input"
     )]
     pub query: Option<String>,
+}
+
+/// The flags of `dfs serp organic`.
+#[derive(Debug, Args)]
+pub struct OrganicArgs {
+    #[command(flatten)]
+    pub query: QueryArg,
 
     /// The search engine. Location and language names are looked up in its own lists
     #[arg(long, value_enum, value_name = "ENGINE", default_value_t = OrganicEngine::Google)]
@@ -147,6 +269,46 @@ pub struct OrganicArgs {
     /// The device to search from, desktop by default
     #[arg(long, value_enum, value_name = "DEVICE")]
     pub device: Option<Device>,
+
+    #[command(flatten)]
+    pub call: CallArgs,
+}
+
+/// The flags of `dfs serp maps`.
+#[derive(Debug, Args)]
+pub struct MapsArgs {
+    #[command(flatten)]
+    pub query: QueryArg,
+
+    #[command(flatten)]
+    pub geo: GeoArgs,
+
+    /// How many places to ask for, 100 by default and 700 at most. Each 100 is billed as
+    /// one page
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+    pub depth: Option<u32>,
+
+    /// The device to search from, desktop by default
+    #[arg(long, value_enum, value_name = "DEVICE")]
+    pub device: Option<Device>,
+
+    #[command(flatten)]
+    pub call: CallArgs,
+}
+
+/// The flags of `dfs serp news`.
+#[derive(Debug, Args)]
+pub struct NewsArgs {
+    #[command(flatten)]
+    pub query: QueryArg,
+
+    #[command(flatten)]
+    pub geo: GeoArgs,
+
+    /// How many articles to ask for, 10 by default and 200 at most. Each 10 is billed as
+    /// one page
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+    pub depth: Option<u32>,
 
     #[command(flatten)]
     pub call: CallArgs,
@@ -172,22 +334,80 @@ impl Device {
 /// Runs `dfs serp`.
 pub fn execute(command: SerpCommand, shell: &mut Shell) -> Result<(), Failure> {
     match command {
-        SerpCommand::Organic(args) => organic(shell, &args),
+        SerpCommand::Organic(args) => {
+            let extra = depth_and_device(args.depth, args.device);
+            let search = Search {
+                spec: args.engine.spec(),
+                engine: args.engine.name(),
+                query: &args.query,
+                geo: &args.geo,
+                call: &args.call,
+            };
+            search.run(shell, extra)
+        }
+        SerpCommand::Maps(args) => {
+            let extra = depth_and_device(args.depth, args.device);
+            Search::on_google(&MAPS, &args.query, &args.geo, &args.call).run(shell, extra)
+        }
+        SerpCommand::News(args) => {
+            let extra = depth_and_device(args.depth, None);
+            Search::on_google(&NEWS, &args.query, &args.geo, &args.call).run(shell, extra)
+        }
     }
 }
 
-/// Runs `dfs serp organic`.
-fn organic(shell: &mut Shell, args: &OrganicArgs) -> Result<(), Failure> {
-    let base = |shell: &mut Shell| {
-        let mut base = args.geo.resolve(shell, args.engine.name())?;
-        if let Some(depth) = args.depth {
-            base.insert("depth".to_owned(), depth.into());
+/// One polished SERP command, as its flags give it.
+struct Search<'a> {
+    spec: &'static Spec,
+    /// The engine whose lists location and language names are looked up in.
+    engine: &'static str,
+    query: &'a QueryArg,
+    geo: &'a GeoArgs,
+    call: &'a CallArgs,
+}
+
+impl<'a> Search<'a> {
+    /// A command on Google.
+    const fn on_google(
+        spec: &'static Spec,
+        query: &'a QueryArg,
+        geo: &'a GeoArgs,
+        call: &'a CallArgs,
+    ) -> Self {
+        Self {
+            spec,
+            engine: "google",
+            query,
+            geo,
+            call,
         }
-        if let Some(device) = args.device {
-            base.insert("device".to_owned(), device.name().into());
-        }
-        Ok(base)
-    };
-    let spec = args.engine.spec();
-    polished::run(shell, spec, args.query.as_deref(), &args.call, base)
+    }
+
+    /// Runs it: each task carries the location, the language and `extra`.
+    fn run(self, shell: &mut Shell, extra: Map<String, Value>) -> Result<(), Failure> {
+        let base = |shell: &mut Shell| {
+            let mut base = self.geo.resolve(shell, self.engine)?;
+            base.extend(extra);
+            Ok(base)
+        };
+        polished::run(
+            shell,
+            self.spec,
+            self.query.query.as_deref(),
+            self.call,
+            base,
+        )
+    }
+}
+
+/// The `depth` and `device` parameters a search was given.
+fn depth_and_device(depth: Option<u32>, device: Option<Device>) -> Map<String, Value> {
+    let mut extra = Map::new();
+    if let Some(depth) = depth {
+        extra.insert("depth".to_owned(), depth.into());
+    }
+    if let Some(device) = device {
+        extra.insert("device".to_owned(), device.name().into());
+    }
+    extra
 }
