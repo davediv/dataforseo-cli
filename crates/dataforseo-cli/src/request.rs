@@ -10,13 +10,14 @@
 //! instead, and is sent as it is.
 
 use dataforseo_client::catalogue::{Endpoint, ParameterLocation, ParameterType, placeholder};
-use dataforseo_client::{Method, bare_path, normalise_path};
+use dataforseo_client::{Method, Response, bare_path, normalise_path};
 use serde_json::{Map, Number, Value, json};
 
 use crate::failure::Failure;
 use crate::output::text_of;
-use crate::shell::Shell;
-use crate::suggest;
+use crate::shape::Shape;
+use crate::shell::{self, Shell};
+use crate::{credentials, lost, suggest};
 
 /// How many names an unknown parameter's error suggests.
 const SUGGESTIONS: usize = 3;
@@ -30,6 +31,22 @@ pub struct Request {
     pub path: String,
     /// The JSON body of a POST request.
     pub body: Option<Value>,
+}
+
+/// Prints the request `--dry-run` would have sent instead of sending it: its method, the
+/// path and full URL it goes to, and its body (`null` for a GET).
+pub fn dry_run(shell: &mut Shell, shape: &Shape, request: &Request) -> Result<(), Failure> {
+    let planned = planned(shell, request)?;
+    shape.print(shell, planned)
+}
+
+/// Sends one request with the credentials in force and waits for its answer. `live` says
+/// the endpoint answers at once, so that a lost reply is sent again (see [`lost::send`]).
+pub fn send(shell: &Shell, request: &Request, live: bool) -> Result<Response, Failure> {
+    let client = credentials::client(shell)?;
+    let body = request.body.as_ref();
+    let sent = lost::send(&client, request.method, &request.path, body, live);
+    Ok(shell::block_on(sent)??)
 }
 
 /// A request as `--dry-run` prints it: its method, path, URL and body.

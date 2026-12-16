@@ -10,6 +10,7 @@
 use std::future::Future;
 use std::io::{self, Cursor, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -52,6 +53,7 @@ pub fn fast_retries() -> RetryPolicy {
 /// How often a test's `dfs` asks for the results of queued tasks.
 pub const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
+/// The credentials tests sign in with.
 pub const LOGIN: &str = "test-login@example.com";
 pub const PASSWORD: &str = "s3cret-T3st-Pa55";
 /// `base64("test-login@example.com:s3cret-T3st-Pa55")`, computed outside Rust.
@@ -325,8 +327,7 @@ pub fn sent(server: &MockServer) -> (String, String, Option<String>, Option<Valu
     let requests = requests(server);
     assert_eq!(requests.len(), 1, "one request is sent");
     let request = &requests[0];
-    let body = (!request.body.is_empty())
-        .then(|| serde_json::from_slice(&request.body).expect("the body is JSON"));
+    let body = (!request.body.is_empty()).then(|| body_of(request));
     (
         request.method.as_str().to_owned(),
         request.url.path().to_owned(),
@@ -446,6 +447,58 @@ pub fn user_data() -> Value {
     }])
 }
 
+/// The requests `server` received at this path, such as `/v3/serp/id_list`.
+pub fn requests_at(server: &MockServer, at: &str) -> Vec<Request> {
+    requests(server)
+        .into_iter()
+        .filter(|request| request.url.path() == at)
+        .collect()
+}
+
+/// The JSON body of a request.
+pub fn body_of(request: &Request) -> Value {
+    serde_json::from_slice(&request.body).expect("the body is JSON")
+}
+
+/// stdout as NDJSON: one JSON object per line.
+pub fn ndjson(stdout: &str) -> Vec<Value> {
+    stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap_or_else(|_| panic!("not JSON: {line}")))
+        .collect()
+}
+
+/// The lines of an input of `count` keyword tasks, `{"keyword":"kw0"}` on.
+pub fn keywords(count: usize) -> String {
+    (0..count)
+        .map(|n| format!("{{\"keyword\":\"kw{n}\"}}\n"))
+        .collect()
+}
+
+/// A response with one successful task, costing `cost`, whose one result holds `items`.
+pub fn with_items(cost: f64, items: Value) -> Value {
+    tasks(&[(
+        20000,
+        "Ok.",
+        cost,
+        json!([{"keyword": "x", "items": items}]),
+    )])
+}
+
+/// The flags that search the United States in English.
+pub const IN_US_ENGLISH: [&str; 4] = ["--location", "2840", "--language", "en"];
+
+/// `dfs serp` with `words`, [`IN_US_ENGLISH`] and `extra`.
+pub fn serp(dfs: &Dfs, words: &[&str], extra: &[&str]) -> Ran {
+    let arguments: Vec<&str> = ["serp"]
+        .into_iter()
+        .chain(words.iter().copied())
+        .chain(IN_US_ENGLISH)
+        .chain(extra.iter().copied())
+        .collect();
+    dfs.run(&arguments)
+}
+
 /// The requests `server` received with this method, such as `GET`.
 pub fn requests_by(server: &MockServer, verb: &str) -> Vec<Request> {
     requests(server)
@@ -456,6 +509,8 @@ pub fn requests_by(server: &MockServer, verb: &str) -> Vec<Request> {
 
 // ------------------------------------------------------------ queued tasks
 
+/// The task-post endpoint most queued tests post to, the path it is requested at, and the id
+/// of the first task it creates.
 pub const TASK_POST: &str = "serp/google/organic/task_post";
 pub const TASK_POST_PATH: &str = "/v3/serp/google/organic/task_post";
 pub const TASK_ID: &str = "12191545-1535-0216-0000-46b7d9f7e8f4";
@@ -476,14 +531,66 @@ pub const WAIT: [&str; 6] = [
     "--wait",
 ];
 
+/// Answers each task post as the API does: one task per task posted, each with a new id,
+/// `task-{n}-{keyword}` counting from 0, and each echoing what was posted in its `data`. A
+/// task whose keyword starts with `bad` is rejected with 40501 at no cost; any other is
+/// created at the cost `Posts::costing` gives, or 0.0006 USD.
+pub struct Posts {
+    made: AtomicUsize,
+    cost: f64,
+}
+
+impl Posts {
+    /// Tasks created at `cost` USD each.
+    pub fn costing(cost: f64) -> Self {
+        Self {
+            made: AtomicUsize::new(0),
+            cost,
+        }
+    }
+}
+
+impl Default for Posts {
+    fn default() -> Self {
+        Self::costing(0.0006)
+    }
+}
+
+impl Respond for Posts {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let tasks: Vec<Value> = body_of(request)
+            .as_array()
+            .expect("the body is a list")
+            .iter()
+            .map(|task| {
+                let n = self.made.fetch_add(1, Ordering::SeqCst);
+                let keyword = task["keyword"].as_str().unwrap_or_default();
+                let (code, message, cost) = if keyword.starts_with("bad") {
+                    (40501, "Invalid Field: 'keyword'.", 0.0)
+                } else {
+                    (20100, "Task Created.", self.cost)
+                };
+                json!({
+                    "id": format!("task-{n}-{keyword}"),
+                    "status_code": code,
+                    "status_message": message,
+                    "cost": cost,
+                    "data": task,
+                    "result": null,
+                })
+            })
+            .collect();
+        ok(json!({"status_code": 20000, "status_message": "Ok.", "tasks": tasks}))
+    }
+}
+
 /// Answers a task post as the API does: one created task per task of the body, the first
 /// with [`TASK_ID`], each echoing what was posted in its `data`.
 pub struct Posted;
 
 impl Respond for Posted {
     fn respond(&self, request: &Request) -> ResponseTemplate {
-        let body: Value = serde_json::from_slice(&request.body).expect("the body is JSON");
-        let tasks: Vec<Value> = body
+        let tasks: Vec<Value> = body_of(request)
             .as_array()
             .expect("the body is a list")
             .iter()
@@ -587,4 +694,20 @@ pub fn task_server(
 /// A server whose task is ready after two polls that find it queued.
 pub fn ready_after_two_polls() -> MockServer {
     task_server(RESULT_AI, 2, queued(40602), ready())
+}
+
+/// Answers each `task_get` with a ready result, of one organic item, for the task id it
+/// asks for.
+pub struct ReadyResult;
+
+impl Respond for ReadyResult {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let id = request.url.path().rsplit('/').next().unwrap_or_default();
+        ok(json!({
+            "id": id.trim_end_matches(".ai"),
+            "status_code": 20000,
+            "status_message": "Ok.",
+            "items": [{"type": "organic", "rank_absolute": 1}],
+        }))
+    }
 }

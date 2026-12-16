@@ -101,15 +101,6 @@ pub enum OrganicEngine {
 }
 
 impl OrganicEngine {
-    /// The engine as API paths name it.
-    const fn name(self) -> &'static str {
-        match self {
-            Self::Google => "google",
-            Self::Bing => "bing",
-            Self::Yahoo => "yahoo",
-        }
-    }
-
     /// `dfs serp organic` on this engine.
     const fn spec(self) -> &'static Spec {
         match self {
@@ -449,76 +440,53 @@ pub fn execute(command: SerpCommand, shell: &mut Shell) -> Result<(), Failure> {
     match command {
         SerpCommand::Organic(args) => {
             let extra = depth_and_device(args.depth, args.device);
-            let search = Search {
-                spec: args.engine.spec(),
-                engine: args.engine.name(),
-                query: &args.query,
-                geo: &args.geo,
-                call: &args.call,
-            };
-            search.run(shell, extra)
+            let spec = args.engine.spec();
+            search(shell, spec, &args.query, &args.geo, &args.call, extra)
         }
         SerpCommand::Maps(args) => {
             let extra = depth_and_device(args.depth, args.device);
-            Search::on_google(&MAPS, &args.query, &args.geo, &args.call).run(shell, extra)
+            search(shell, &MAPS, &args.query, &args.geo, &args.call, extra)
         }
         SerpCommand::News(args) => {
             let extra = depth_and_device(args.depth, None);
-            Search::on_google(&NEWS, &args.query, &args.geo, &args.call).run(shell, extra)
+            search(shell, &NEWS, &args.query, &args.geo, &args.call, extra)
         }
         SerpCommand::AiMode(args) => {
             let extra = depth_and_device(None, args.device);
-            Search::on_google(&AI_MODE, &args.query, &args.geo, &args.call).run(shell, extra)
+            search(shell, &AI_MODE, &args.query, &args.geo, &args.call, extra)
         }
         SerpCommand::Autocomplete(args) => {
-            Search::on_google(&AUTOCOMPLETE, &args.query, &args.geo, &args.call)
-                .run(shell, Map::new())
+            let extra = Map::new();
+            search(
+                shell,
+                &AUTOCOMPLETE,
+                &args.query,
+                &args.geo,
+                &args.call,
+                extra,
+            )
         }
     }
 }
 
-/// One polished SERP command, as its flags give it.
-struct Search<'a> {
+/// Runs one polished SERP command: each task carries the location, the language and
+/// `extra`. Location and language names are looked up in the lists of the engine the
+/// command's endpoint searches, its second segment, as in `serp/bing/organic/live/advanced`.
+fn search(
+    shell: &mut Shell,
     spec: &'static Spec,
-    /// The engine whose lists location and language names are looked up in.
-    engine: &'static str,
-    query: &'a QueryArg,
-    geo: &'a GeoArgs,
-    call: &'a CallArgs,
-}
-
-impl<'a> Search<'a> {
-    /// A command on Google.
-    const fn on_google(
-        spec: &'static Spec,
-        query: &'a QueryArg,
-        geo: &'a GeoArgs,
-        call: &'a CallArgs,
-    ) -> Self {
-        Self {
-            spec,
-            engine: "google",
-            query,
-            geo,
-            call,
-        }
-    }
-
-    /// Runs it: each task carries the location, the language and `extra`.
-    fn run(self, shell: &mut Shell, extra: Map<String, Value>) -> Result<(), Failure> {
-        let base = |shell: &mut Shell| {
-            let mut base = self.geo.resolve(shell, self.engine)?;
-            base.extend(extra);
-            Ok(base)
-        };
-        polished::run(
-            shell,
-            self.spec,
-            self.query.query.as_deref(),
-            self.call,
-            base,
-        )
-    }
+    query: &QueryArg,
+    geo: &GeoArgs,
+    call: &CallArgs,
+    extra: Map<String, Value>,
+) -> Result<(), Failure> {
+    let engine = spec.endpoint.split('/').nth(1).unwrap_or_default();
+    let base = |shell: &mut Shell| {
+        let mut base = geo.resolve(shell, engine)?;
+        base.extend(extra);
+        Ok(base)
+    };
+    polished::run(shell, spec, query.query.as_deref(), call, base)
 }
 
 /// The `depth` and `device` parameters a search was given.

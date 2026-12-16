@@ -2,39 +2,18 @@
 
 mod support;
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use dataforseo_cli::ledger::{RunStatus, TaskStatus};
 use serde_json::{Value, json};
-use support::{Dfs, TASK_POST, TASK_POST_PATH, block_on, ok, requests, requests_by};
+use support::{
+    Dfs, LIVE, Posts, TASK_POST, TASK_POST_PATH, block_on, body_of, keywords, ndjson, ok, requests,
+    requests_at, requests_by,
+};
 use tempfile::TempDir;
 use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
-
-/// The Live endpoint the bulk tests call.
-const LIVE: &str = "serp/google/organic/live/advanced";
-
-/// The lines of an input of `count` keywords, `kw0` on.
-fn keywords(count: usize) -> String {
-    (0..count)
-        .map(|n| format!("{{\"keyword\":\"kw{n}\"}}\n"))
-        .collect()
-}
-
-/// The JSON body of a request.
-fn body_of(request: &Request) -> Value {
-    serde_json::from_slice(&request.body).expect("the body is JSON")
-}
-
-/// stdout as NDJSON: one JSON object per line.
-fn ndjson(stdout: &str) -> Vec<Value> {
-    stdout
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap_or_else(|_| panic!("not JSON: {line}")))
-        .collect()
-}
 
 /// The keyword of each row's input, in the order of the rows.
 fn input_keywords(rows: &[Value]) -> Vec<String> {
@@ -64,10 +43,10 @@ fn ending_of(keyword: &str) -> (u32, &'static str) {
 }
 
 /// The input lines of these keywords.
-fn lines_of(keywords: &[&str]) -> String {
+fn lines_of(keywords: &[impl AsRef<str>]) -> String {
     keywords
         .iter()
-        .map(|keyword| format!("{{\"keyword\":\"{keyword}\"}}\n"))
+        .map(|keyword| format!("{{\"keyword\":\"{}\"}}\n", keyword.as_ref()))
         .collect()
 }
 
@@ -81,44 +60,6 @@ fn failed_tasks(stderr: &str) -> Vec<Value> {
 }
 
 // ------------------------------------------------------------ task posts
-
-/// Answers each task post with one task per task posted, every id new and ending in the
-/// task's keyword. A task [`ending_of`] rejects is rejected; any other is created.
-struct Posts {
-    made: AtomicUsize,
-}
-
-impl Respond for Posts {
-    fn respond(&self, request: &Request) -> ResponseTemplate {
-        let body = body_of(request);
-        let tasks: Vec<Value> = body
-            .as_array()
-            .expect("a list")
-            .iter()
-            .map(|task| {
-                let n = self.made.fetch_add(1, Ordering::SeqCst);
-                let keyword = task["keyword"].as_str().unwrap_or_default();
-                let (code, message) = match ending_of(keyword) {
-                    rejected @ (40501, _) => rejected,
-                    _ => (20100, "Task Created."),
-                };
-                json!({
-                    "id": format!("task-{n}-{keyword}"),
-                    "status_code": code,
-                    "status_message": message,
-                    "cost": if code == 20100 { 0.0006 } else { 0.0 },
-                    "data": task,
-                    "result": null,
-                })
-            })
-            .collect();
-        ok(json!({
-            "status_code": 20000,
-            "status_message": "Ok.",
-            "tasks": tasks,
-        }))
-    }
-}
 
 /// Answers a task's trimmed result with one item naming the task, or as [`ending_of`]
 /// ends the task its id names.
@@ -156,9 +97,7 @@ fn queue_server() -> MockServer {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path(TASK_POST_PATH))
-            .respond_with(Posts {
-                made: AtomicUsize::new(0),
-            })
+            .respond_with(Posts::default())
             .mount(&server)
             .await;
         Mock::given(method("GET"))
@@ -389,6 +328,7 @@ fn live_server(delay_of: fn(&str) -> Duration) -> (MockServer, Arc<Mutex<Vec<Ins
 /// Every request is answered after this long.
 const ANSWER_TIME: Duration = Duration::from_millis(150);
 
+/// How long the server takes to answer any input: [`ANSWER_TIME`].
 fn answer_time(_: &str) -> Duration {
     ANSWER_TIME
 }
@@ -538,10 +478,6 @@ fn hundred_with_three(failing: &str) -> Vec<String> {
         .collect()
 }
 
-fn lines_of_owned(keywords: &[String]) -> String {
-    lines_of(&keywords.iter().map(String::as_str).collect::<Vec<_>>())
-}
-
 /// Checks a run of 100 tasks of which 3 failed: 97 rows on stdout, one line per failure on
 /// stderr with its input, code and message, and exit 5.
 fn assert_three_of_100_failed(ran: &support::Ran, failing: &str, code: u32) {
@@ -586,7 +522,7 @@ fn assert_three_of_100_failed(ran: &support::Ran, failing: &str, code: u32) {
 #[test]
 fn tasks_rejected_at_posting_are_reported_and_the_rest_printed_with_exit_5() {
     let server = queue_server();
-    let dfs = Dfs::signed_in_at(&server).stdin(&lines_of_owned(&hundred_with_three("bad")));
+    let dfs = Dfs::signed_in_at(&server).stdin(&lines_of(&hundred_with_three("bad")));
 
     let ran = dfs.run(&["api", TASK_POST, "--input", "-"]);
 
@@ -610,7 +546,7 @@ fn tasks_rejected_at_posting_are_reported_and_the_rest_printed_with_exit_5() {
 #[test]
 fn tasks_that_fail_once_queued_are_reported_and_a_resume_gives_the_same_split() {
     let server = queue_server();
-    let dfs = Dfs::signed_in_at(&server).stdin(&lines_of_owned(&hundred_with_three("gone")));
+    let dfs = Dfs::signed_in_at(&server).stdin(&lines_of(&hundred_with_three("gone")));
 
     let ran = dfs.run(&["api", TASK_POST, "--input", "-"]);
 
@@ -703,5 +639,57 @@ fn a_person_reads_each_failed_task_on_one_line() {
                 && line.contains("Invalid Field")),
         "{}",
         ran.stderr
+    );
+}
+
+#[test]
+fn a_resume_reports_the_inputs_a_failed_post_never_sent() {
+    // The first batch is posted; every post after it fails.
+    let server = block_on(async {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(TASK_POST_PATH))
+            .respond_with(Posts::default())
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(TASK_POST_PATH))
+            .respond_with(ResponseTemplate::new(400))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex("^/v3/serp/google/organic/task_get/"))
+            .respond_with(Results)
+            .mount(&server)
+            .await;
+        server
+    });
+    let dfs = Dfs::signed_in_at(&server).stdin(&keywords(150));
+    let ran = dfs.run(&["api", TASK_POST, "--input", "-", "--wait"]);
+    assert_ne!(ran.code, 0, "{}", ran.stderr);
+    let id = dfs.runs()[0].id.clone();
+
+    let resumed = dfs.run(&["runs", "resume", &id]);
+
+    assert_eq!(resumed.code, 5, "{}", resumed.stderr);
+    assert_eq!(
+        resumed.stdout.lines().count(),
+        100,
+        "the posted tasks are collected"
+    );
+    assert!(
+        resumed.last_error()["message"]
+            .as_str()
+            .unwrap()
+            .contains("50 of 150 inputs were never sent"),
+        "{}",
+        resumed.stderr
+    );
+    assert_eq!(dfs.runs()[0].status, RunStatus::Posting);
+    assert_eq!(
+        requests_at(&server, TASK_POST_PATH).len(),
+        2,
+        "nothing is posted again"
     );
 }

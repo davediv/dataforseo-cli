@@ -17,9 +17,10 @@ use std::fmt::Write as _;
 use clap::Args;
 use serde_json::{Map, Value};
 
-use crate::config::{ConfigFile, Location, Profile};
+use crate::config::{ConfigFile, Profile};
 use crate::failure::Failure;
-use crate::reference;
+use crate::output::text_of;
+use crate::reference::{self, List};
 use crate::shell::Shell;
 
 /// How many candidates an ambiguous name's error lists.
@@ -39,73 +40,16 @@ pub struct GeoArgs {
     pub language: Option<String>,
 }
 
-/// The two settings and how each is looked up.
-#[derive(Debug, Clone, Copy)]
-enum Setting {
-    Location,
-    Language,
-}
-
-impl Setting {
-    /// Its flag.
-    const fn flag(self) -> &'static str {
-        match self {
-            Self::Location => "--location",
-            Self::Language => "--language",
-        }
-    }
-
-    /// Its key in `dfs config set`.
-    const fn key(self) -> &'static str {
-        match self {
-            Self::Location => "default-location",
-            Self::Language => "default-language",
-        }
-    }
-
-    /// The field of the task its code goes in.
-    const fn code_field(self) -> &'static str {
-        match self {
-            Self::Location => "location_code",
-            Self::Language => "language_code",
-        }
-    }
-
-    /// The field of a reference entry its name is in.
-    const fn name_field(self) -> &'static str {
-        match self {
-            Self::Location => "location_name",
-            Self::Language => "language_name",
-        }
-    }
-
-    /// The reference list of `engine` it is looked up in.
-    fn list(self, engine: &str) -> String {
-        match self {
-            Self::Location => format!("serp/{engine}/locations"),
-            Self::Language => format!("serp/{engine}/languages"),
-        }
-    }
-
-    /// The command that finds one by name.
-    const fn lookup(self) -> &'static str {
-        match self {
-            Self::Location => "dfs locations",
-            Self::Language => "dfs languages",
-        }
-    }
-
-    /// Whether `value` is already a code: digits for a location, and for a language two or
-    /// three letters with a region after a hyphen, such as `en` or `zh-TW`.
-    fn is_code(self, value: &str) -> bool {
-        match self {
-            Self::Location => !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()),
-            Self::Language => {
-                let (base, region) = value.split_once('-').unwrap_or((value, ""));
-                (2..=3).contains(&base.len())
-                    && base.chars().all(|c| c.is_ascii_alphabetic())
-                    && region.chars().all(|c| c.is_ascii_alphanumeric())
-            }
+/// Whether `value` is already a code of `list`: digits for a location, and for a language
+/// two or three letters with a region after a hyphen, such as `en` or `zh-TW`.
+fn is_code(list: List, value: &str) -> bool {
+    match list {
+        List::Locations => !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()),
+        List::Languages => {
+            let (base, region) = value.split_once('-').unwrap_or((value, ""));
+            (2..=3).contains(&base.len())
+                && base.chars().all(|c| c.is_ascii_alphabetic())
+                && region.chars().all(|c| c.is_ascii_alphanumeric())
         }
     }
 }
@@ -125,22 +69,23 @@ impl GeoArgs {
             None
         };
         let defaults = profile.as_ref().map(|(_, profile)| profile);
-        let location = given(&self.location, defaults, Setting::Location)
-            .ok_or_else(|| missing(Setting::Location, profile.as_ref()))?;
-        let language = given(&self.language, defaults, Setting::Language)
-            .ok_or_else(|| missing(Setting::Language, profile.as_ref()))?;
+        let location = given(&self.location, defaults, List::Locations)
+            .ok_or_else(|| missing(List::Locations, profile.as_ref()))?;
+        let language = given(&self.language, defaults, List::Languages)
+            .ok_or_else(|| missing(List::Languages, profile.as_ref()))?;
 
         let mut task = Map::new();
-        for (setting, value) in [(Setting::Location, location), (Setting::Language, language)] {
-            let code = code_of(shell, setting, &value, engine)?;
-            task.insert(setting.code_field().to_owned(), code);
+        for (list, value) in [(List::Locations, location), (List::Languages, language)] {
+            let code = code_of(shell, list, &value, engine)?;
+            task.insert(list.code_field().to_owned(), code);
         }
         Ok(task)
     }
 }
 
-/// The value of a setting: its flag, else the profile's default. A blank flag is absent.
-fn given(flag: &Option<String>, profile: Option<&Profile>, setting: Setting) -> Option<String> {
+/// The value of the setting looked up in `list`: its flag, else the profile's default. A
+/// blank flag is absent.
+fn given(flag: &Option<String>, profile: Option<&Profile>, list: List) -> Option<String> {
     let flag = flag
         .as_deref()
         .map(str::trim)
@@ -149,134 +94,105 @@ fn given(flag: &Option<String>, profile: Option<&Profile>, setting: Setting) -> 
         return Some(flag.to_owned());
     }
     let profile = profile?;
-    match setting {
-        Setting::Location => profile
-            .default_location
-            .as_ref()
-            .map(|location| match location {
-                Location::Code(code) => code.to_string(),
-                Location::Name(name) => name.clone(),
-            }),
-        Setting::Language => profile.default_language.clone(),
+    match list {
+        List::Locations => profile.default_location.as_ref().map(ToString::to_string),
+        List::Languages => profile.default_language.clone(),
     }
 }
 
-/// The failure for a setting given by neither its flag nor the profile.
-fn missing(setting: Setting, profile: Option<&(String, Profile)>) -> Failure {
+/// The failure for the setting looked up in `list` when neither its flag nor the profile
+/// gives it. Its flag is `--location` or `--language`, and its key in `dfs config set`
+/// `default-location` or `default-language`.
+fn missing(list: List, profile: Option<&(String, Profile)>) -> Failure {
     let name = profile.map_or("default", |(name, _)| name.as_str());
+    let noun = list.noun();
     Failure::usage(format!(
-        "no {}: pass {}, or set a default for profile `{name}`",
-        noun(setting),
-        setting.flag()
+        "no {noun}: pass --{noun}, or set a default for profile `{name}`"
     ))
     .with_hint(format!(
-        "Pass {flag} <name or code>, or run `dfs config set {key} <name or code>` once. Find \
-         one with `{lookup} <name>`.",
-        flag = setting.flag(),
-        key = setting.key(),
-        lookup = setting.lookup()
+        "Pass --{noun} <name or code>, or run `dfs config set default-{noun} <name or code>` \
+         once. Find one with `{} <name>`.",
+        lookup(list)
     ))
 }
 
-/// What a setting is, in words.
-const fn noun(setting: Setting) -> &'static str {
-    match setting {
-        Setting::Location => "location",
-        Setting::Language => "language",
-    }
+/// The command that finds an entry of `list` by name: `dfs locations` or `dfs languages`.
+fn lookup(list: List) -> String {
+    format!("dfs {}s", list.noun())
 }
 
 /// The code to send for a value: the value itself when it is a code, else the code of the
 /// one entry of `engine`'s list it names.
-fn code_of(
-    shell: &mut Shell,
-    setting: Setting,
-    value: &str,
-    engine: &str,
-) -> Result<Value, Failure> {
-    if setting.is_code(value) {
-        return Ok(match setting {
-            Setting::Location => value
+fn code_of(shell: &mut Shell, list: List, value: &str, engine: &str) -> Result<Value, Failure> {
+    if is_code(list, value) {
+        return Ok(match list {
+            List::Locations => value
                 .parse::<u64>()
                 .map_or_else(|_| value.into(), Value::from),
-            Setting::Language => value.into(),
+            List::Languages => value.into(),
         });
     }
-    let rows = reference::rows(shell, &setting.list(engine), false)?;
-    let entry = pick(&rows, setting, value)?;
-    entry.get(setting.code_field()).cloned().ok_or_else(|| {
+    let rows = reference::rows(shell, &list.path(engine), false)?;
+    let entry = pick(&rows, list, value)?;
+    entry.get(list.code_field()).cloned().ok_or_else(|| {
         Failure::unexpected(format!(
             "the {} list has an entry without a code",
-            noun(setting)
+            list.noun()
         ))
     })
 }
 
 /// The one entry a name means: the one whose whole name it is, else the only one holding
 /// it. None or several is a usage error, several listed with their codes.
-fn pick<'a>(rows: &'a [Value], setting: Setting, name: &str) -> Result<&'a Value, Failure> {
-    let found = reference::matching(rows, setting.name_field(), setting.code_field(), name);
+fn pick<'a>(rows: &'a [Value], list: List, name: &str) -> Result<&'a Value, Failure> {
+    let found = reference::matching(rows, list, name);
     let whole: Vec<&Value> = found
         .iter()
         .copied()
-        .filter(|entry| name_of(entry, setting).eq_ignore_ascii_case(name))
+        .filter(|entry| name_of(entry, list).eq_ignore_ascii_case(name))
         .collect();
     match (whole.as_slice(), found.as_slice()) {
         ([one], _) | ([], [one]) => Ok(one),
         (_, []) => Err(
-            Failure::usage(format!("no {} is called \"{name}\"", noun(setting))).with_hint(
-                format!(
-                    "Find one with `{} <part of its name>`, and pass its name or code.",
-                    setting.lookup()
-                ),
-            ),
+            Failure::usage(format!("no {} is called \"{name}\"", list.noun())).with_hint(format!(
+                "Find one with `{} <part of its name>`, and pass its name or code.",
+                lookup(list)
+            )),
         ),
         (_, several) => {
             let candidates = if whole.len() > 1 { &whole } else { several };
             let mut hint = format!(
                 "\"{name}\" matches {} {}s; pass one of them by its full name or code:",
                 candidates.len(),
-                noun(setting)
+                list.noun()
             );
             for entry in candidates.iter().take(CANDIDATES) {
-                let code = entry
-                    .get(setting.code_field())
-                    .cloned()
-                    .unwrap_or(Value::Null);
+                let code = entry.get(list.code_field()).unwrap_or(&Value::Null);
                 // Writing to a String cannot fail.
-                let _ = write!(hint, "\n  {}  {}", name_of(entry, setting), plain(&code));
+                let _ = write!(hint, "\n  {}  {}", name_of(entry, list), text_of(code));
             }
             if candidates.len() > CANDIDATES {
                 let _ = write!(
                     hint,
                     "\n  … and {} more: `{} {name}` lists them all.",
                     candidates.len() - CANDIDATES,
-                    setting.lookup()
+                    lookup(list)
                 );
             }
-            Err(Failure::usage(format!(
-                "\"{name}\" matches more than one {}",
-                noun(setting)
-            ))
-            .with_hint(hint))
+            Err(
+                Failure::usage(format!("\"{name}\" matches more than one {}", list.noun()))
+                    .with_hint(hint),
+            )
         }
     }
 }
 
 /// An entry's name.
-fn name_of(entry: &Value, setting: Setting) -> &str {
+fn name_of(entry: &Value, list: List) -> &str {
     entry
-        .get(setting.name_field())
+        .get(list.name_field())
         .and_then(Value::as_str)
         .unwrap_or_default()
-}
-
-/// A code as text: a string without its quotes.
-fn plain(code: &Value) -> String {
-    match code {
-        Value::String(text) => text.clone(),
-        other => other.to_string(),
-    }
 }
 
 #[cfg(test)]
@@ -288,14 +204,14 @@ mod tests {
     #[test]
     fn a_code_is_told_from_a_name() {
         for code in ["en", "pt", "zh-TW", "haw"] {
-            assert!(Setting::Language.is_code(code), "{code}");
+            assert!(is_code(List::Languages, code), "{code}");
         }
         for name in ["English", "Portuguese (Brazil)", "e", ""] {
-            assert!(!Setting::Language.is_code(name), "{name}");
+            assert!(!is_code(List::Languages, name), "{name}");
         }
-        assert!(Setting::Location.is_code("2840"));
-        assert!(!Setting::Location.is_code("United States"));
-        assert!(!Setting::Location.is_code(""));
+        assert!(is_code(List::Locations, "2840"));
+        assert!(!is_code(List::Locations, "United States"));
+        assert!(!is_code(List::Locations, ""));
     }
 
     #[test]
@@ -305,7 +221,7 @@ mod tests {
             json!({"location_name": "United States", "location_code": 2840}),
         ];
 
-        let found = pick(&rows, Setting::Location, "united states").unwrap();
+        let found = pick(&rows, List::Locations, "united states").unwrap();
 
         assert_eq!(found["location_code"], 2840);
     }
@@ -319,10 +235,10 @@ mod tests {
         ];
 
         assert_eq!(
-            pick(&rows, Setting::Location, "jakarta").unwrap()["location_code"],
+            pick(&rows, List::Locations, "jakarta").unwrap()["location_code"],
             1007700
         );
-        let error = pick(&rows, Setting::Location, "Springfield").unwrap_err();
+        let error = pick(&rows, List::Locations, "Springfield").unwrap_err();
         let hint = error.hint().unwrap_or_default();
         assert!(
             hint.contains("Springfield,Illinois,United States  1016367"),
@@ -332,6 +248,6 @@ mod tests {
             hint.contains("Springfield,Missouri,United States  1016500"),
             "{hint}"
         );
-        assert!(pick(&rows, Setting::Location, "Atlantis").is_err());
+        assert!(pick(&rows, List::Locations, "Atlantis").is_err());
     }
 }

@@ -13,19 +13,20 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use dataforseo_client::catalogue::{Catalogue, Kind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::clock::unix_seconds;
 use crate::failure::Failure;
 use crate::files::{create_private_dir, replace_private};
-use crate::shell::Shell;
+use crate::shell::{self, Shell};
 use crate::{credentials, output};
 
 /// How long a cached list is used before it is fetched again: 30 days.
-pub const MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+const MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 /// The folder of the reference lists inside the cache directory.
 const LISTS_DIR: &str = "reference";
@@ -33,15 +34,54 @@ const LISTS_DIR: &str = "reference";
 /// The folder of the sandbox's lists inside [`LISTS_DIR`].
 const SANDBOX_DIR: &str = "sandbox";
 
+/// A list of a search engine's: where it searches, or in which language.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum List {
+    Locations,
+    Languages,
+}
+
+impl List {
+    /// The reference endpoint of this list for `engine`, as the API's paths name it, such
+    /// as `serp/google/locations`.
+    pub fn path(self, engine: &str) -> String {
+        format!("serp/{engine}/{}s", self.noun())
+    }
+
+    /// The field of an entry's name.
+    pub const fn name_field(self) -> &'static str {
+        match self {
+            Self::Locations => "location_name",
+            Self::Languages => "language_name",
+        }
+    }
+
+    /// The field of an entry's code, which is also the task's.
+    pub const fn code_field(self) -> &'static str {
+        match self {
+            Self::Locations => "location_code",
+            Self::Languages => "language_code",
+        }
+    }
+
+    /// What one entry is, for messages.
+    pub const fn noun(self) -> &'static str {
+        match self {
+            Self::Locations => "location",
+            Self::Languages => "language",
+        }
+    }
+}
+
 /// A reference list as the cache keeps it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Cached {
+struct Cached {
     /// The reference endpoint the list came from, such as `serp/google/locations`.
-    pub endpoint: String,
+    endpoint: String,
     /// When it was fetched, in seconds since the Unix epoch.
-    pub fetched_at: u64,
+    fetched_at: u64,
     /// Its entries, as the API gave them.
-    pub rows: Vec<Value>,
+    rows: Vec<Value>,
 }
 
 /// The entries of the reference list at `path`: the cached ones while they are fresh and
@@ -57,13 +97,11 @@ pub fn rows(shell: &mut Shell, path: &str, refresh: bool) -> Result<Vec<Value>, 
         )));
     }
     let file = file_of(shell, path);
-    let cached = file.as_ref().and_then(|file| read(file, path));
-    let now = seconds(SystemTime::now());
-    if let Some(cached) = &cached
-        && !refresh
-        && now.saturating_sub(cached.fetched_at) < MAX_AGE.as_secs()
-    {
-        return Ok(cached.rows.clone());
+    let mut cached = file.as_ref().and_then(|file| read(file, path));
+    let now = unix_seconds(SystemTime::now());
+    let fresh = |cached: &mut Cached| now.saturating_sub(cached.fetched_at) < MAX_AGE.as_secs();
+    if let Some(cached) = cached.take_if(|cached| !refresh && fresh(cached)) {
+        return Ok(cached.rows);
     }
 
     let fetched = fetch(shell, path);
@@ -100,7 +138,7 @@ pub fn rows(shell: &mut Shell, path: &str, refresh: bool) -> Result<Vec<Value>, 
 /// Fetches the reference list at `path` from the API.
 fn fetch(shell: &mut Shell, path: &str) -> Result<Vec<Value>, Failure> {
     let client = credentials::client(shell)?;
-    let response = shell.block_on(client.get(path))??.into_checked()?;
+    let response = shell::block_on(client.get(path))??.into_checked()?;
     Ok(output::results(response))
 }
 
@@ -131,30 +169,16 @@ fn write(file: &Path, cached: &Cached) -> std::io::Result<()> {
     replace_private(file, &bytes)
 }
 
-/// A time in seconds since the Unix epoch; the epoch for a time before it.
-fn seconds(time: SystemTime) -> u64 {
-    time.duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs())
-}
-
-/// The entries of a list whose `name_field` holds `query`, ignoring case, or whose
-/// `code_field` is `query`. Those whose whole name is the query come first, then those
-/// whose name starts with it, then the rest, each in the list's order.
-pub fn matching<'a>(
-    rows: &'a [Value],
-    name_field: &str,
-    code_field: &str,
-    query: &str,
-) -> Vec<&'a Value> {
+/// The entries of a list whose name holds `query`, ignoring case, or whose code is
+/// `query`. Those whose whole name is the query come first, then those whose name starts
+/// with it, then the rest, each in the list's order.
+pub fn matching<'a>(rows: &'a [Value], list: List, query: &str) -> Vec<&'a Value> {
     let query = query.trim().to_lowercase();
     let mut found: Vec<(u8, &Value)> = rows
         .iter()
         .filter_map(|row| {
-            let name = row.get(name_field)?.as_str()?.to_lowercase();
-            let code = match row.get(code_field)? {
-                Value::String(code) => code.to_lowercase(),
-                other => other.to_string(),
-            };
+            let name = row.get(list.name_field())?.as_str()?.to_lowercase();
+            let code = output::text_of(row.get(list.code_field())?).to_lowercase();
             let rank = if name == query || code == query {
                 0
             } else if name.starts_with(&query) {
@@ -193,7 +217,7 @@ mod tests {
             json!({"location_name": "Berlin,Germany", "location_code": 4}),
         ];
 
-        let found = matching(&rows, "location_name", "location_code", "JAKARTA");
+        let found = matching(&rows, List::Locations, "JAKARTA");
 
         assert_eq!(
             names(&found),
@@ -203,7 +227,7 @@ mod tests {
                 "South Jakarta,Jakarta,Indonesia"
             ]
         );
-        assert!(matching(&rows, "location_name", "location_code", "paris").is_empty());
+        assert!(matching(&rows, List::Locations, "paris").is_empty());
     }
 
     #[test]
@@ -213,11 +237,11 @@ mod tests {
             json!({"language_name": "Bengali", "language_code": "bn"}),
         ];
 
-        let found = matching(&rows, "language_name", "language_code", "EN");
+        let found = matching(&rows, List::Languages, "EN");
 
         assert_eq!(found[0]["language_name"], "English");
         let germany = [json!({"location_name": "Germany", "location_code": 2276})];
-        let found = matching(&germany, "location_name", "location_code", "2276");
+        let found = matching(&germany, List::Locations, "2276");
         assert_eq!(found.len(), 1);
     }
 }

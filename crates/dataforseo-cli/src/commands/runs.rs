@@ -1,4 +1,4 @@
-//! `dfs runs`: the runs of queued tasks that the ledger keeps, and collecting them again.
+//! `dfs runs`: the runs the ledger keeps, and collecting them again.
 //!
 //! `list` shows the runs, newest first; `show` prints one run's record; `resume` collects a
 //! run's results; `prune` deletes old runs. Runs older than 30 days are deleted on their
@@ -24,7 +24,7 @@ use crate::output::{self, RowFormat, counted};
 use crate::polished;
 use crate::shape::{Shape, ShapeArgs};
 use crate::shell::Shell;
-use crate::workflow::{self, Options};
+use crate::workflow::{self, Limits, Options};
 
 /// What `dfs runs` does.
 #[derive(Debug, Subcommand)]
@@ -37,7 +37,8 @@ pub enum RunsCommand {
         id: String,
     },
     /// Collect a run's results: every result that is ready, those printed before included.
-    /// It never posts and costs nothing
+    /// It pays for nothing it paid for before: a run its cost cap stopped sends only the
+    /// inputs it never sent
     Resume(ResumeArgs),
     /// Delete the runs started at least a given time ago
     Prune {
@@ -132,17 +133,17 @@ fn resume(shell: &mut Shell, args: ResumeArgs) -> Result<(), Failure> {
     let shape = Shape::new(&args.shape)?;
     let ledger = shell.ledger()?;
     let run = find(&ledger, &args.id)?;
-    // A polished command's run collects the complete results, as the command did, and
-    // prints its compact rows unless --full asks for those results.
-    let command = run.command.as_deref().and_then(polished::find);
+    // A polished command's run prints its compact rows, as the command did, unless --full
+    // asks for the complete results.
     let options = Options {
         raw: args.raw,
-        full: args.full || command.is_some(),
+        full: args.full,
         wait_limit: args.wait_limit,
-        concurrency: None,
-        max_cost: args.max_cost,
-        command,
-        compact: !args.full,
+        limits: Limits {
+            concurrency: None,
+            max_cost: args.max_cost,
+        },
+        command: run.command.as_deref().and_then(polished::find),
     };
     workflow::resume(shell, &shape, &ledger, run, options, started)
 }

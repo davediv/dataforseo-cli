@@ -5,6 +5,7 @@
 //! - A script gets each failure as one JSON object; a person gets a readable line.
 //! - Nothing prompts unless both stdin and stdout are terminals.
 
+use std::collections::HashSet;
 use std::env;
 use std::future::Future;
 use std::io::{self, BufWriter, ErrorKind, IsTerminal, Read, Write};
@@ -153,6 +154,7 @@ impl Shell {
                 coloured: coloured(io.stderr_is_terminal, io.no_color),
                 // Machine first: JSON unless a person is reading both channels.
                 structured: !(io.stdout_is_terminal && io.stderr_is_terminal),
+                warned: Arc::default(),
             },
         }
     }
@@ -260,6 +262,11 @@ impl Shell {
         self.reporter.warn(text);
     }
 
+    /// Prints a warning only the first time. See [`Reporter::warn_once`].
+    pub fn warn_once(&self, text: &str) {
+        self.reporter.warn_once(text);
+    }
+
     /// Prints a line for the reader on stderr, such as what a command did.
     pub fn note(&self, text: &str) {
         self.reporter.line(text);
@@ -323,12 +330,6 @@ impl Shell {
         let reporter = self.reporter();
         builder.on_event(move |event| reporter.log(event))
     }
-
-    /// Runs a request, or anything else that waits on the network, to its end. See
-    /// [`block_on`].
-    pub fn block_on<F: Future>(&self, future: F) -> Result<F::Output, Failure> {
-        block_on(future)
-    }
 }
 
 /// Runs a future that waits on the network to its end, on a runtime of its own. A command
@@ -359,6 +360,8 @@ pub struct Reporter {
     stderr: Arc<Mutex<Box<dyn Write + Send>>>,
     coloured: bool,
     structured: bool,
+    /// The warnings given once so far (see [`Reporter::warn_once`]).
+    warned: Arc<Mutex<HashSet<String>>>,
 }
 
 impl Reporter {
@@ -393,6 +396,19 @@ impl Reporter {
     pub fn warn(&self, text: &str) {
         let style = self.style(WARNING_STYLE);
         self.line(&format!("{style}warning:{style:#} {text}"));
+    }
+
+    /// Prints a warning about something a command may meet more than once, such as the
+    /// config file that several of its steps read: only the first time.
+    pub fn warn_once(&self, text: &str) {
+        let first = self
+            .warned
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(text.to_owned());
+        if first {
+            self.warn(text);
+        }
     }
 
     /// Logs one step of a request: what is sent, then how and how fast it ended.

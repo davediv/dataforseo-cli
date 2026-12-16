@@ -34,8 +34,6 @@ fn serp_server() -> MockServer {
     server_with(ok(tasks(&[(20000, "Ok.", 0.002, serp_result())])))
 }
 
-/// Signed in by the environment and pointed at `server`.
-
 // ------------------------------------------------------------ the request
 
 #[test]

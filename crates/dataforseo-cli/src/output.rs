@@ -11,7 +11,7 @@
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anstyle::Style;
 use dataforseo_client::{Response, Task};
@@ -24,7 +24,7 @@ use crate::shape::Shape;
 use crate::shell::Shell;
 
 /// The column that holds a row that is not an object, such as a number a filter gave.
-const VALUE_COLUMN: &str = "value";
+pub const VALUE_COLUMN: &str = "value";
 
 /// The style of a table's header on a colour terminal.
 const HEADER_STYLE: Style = Style::new().bold();
@@ -85,7 +85,7 @@ pub fn rows(value: Value) -> Vec<Value> {
 }
 
 /// How many of the [`rows`] one result gives.
-pub fn rows_in(result: &Value) -> usize {
+fn rows_in(result: &Value) -> usize {
     match result.get("items") {
         Some(Value::Array(items)) => items.len(),
         Some(Value::Null) => 0,
@@ -133,18 +133,31 @@ pub fn cost(usd: f64) -> String {
 
 /// The summary line of a call, such as `20000 Ok. · 1 task · 100 items · 0.002 USD · 1.24 s`:
 /// the response's status, its tasks, and [`summary_tail`].
-pub fn response_summary(response: &Response, elapsed: Duration) -> String {
+fn response_summary(response: &Response, elapsed: Duration) -> String {
+    let tasks = counted(response.tasks().len(), "task");
+    summary_line(
+        response,
+        &tasks,
+        items_in(response),
+        response.total_cost(),
+        elapsed,
+    )
+}
+
+/// A summary line with the status of `response`, then `sent` (what was sent, such as
+/// `3 pages`), its failed tasks, the rows, the cost and the time taken.
+pub fn summary_line(
+    response: &Response,
+    sent: &str,
+    items: usize,
+    usd: Option<f64>,
+    elapsed: Duration,
+) -> String {
     format!(
-        "{} {} · {}{}",
+        "{} {} · {sent}{}",
         response.status_code(),
         response.status_message(),
-        counted(response.tasks().len(), "task"),
-        summary_tail(
-            response.failed_tasks().count(),
-            items_in(response),
-            response.total_cost(),
-            elapsed
-        )
+        summary_tail(response.failed_tasks().count(), items, usd, elapsed)
     )
 }
 
@@ -166,6 +179,62 @@ pub fn summary_tail(failed: usize, items: usize, usd: Option<f64>, elapsed: Dura
         elapsed.as_secs_f64()
     );
     tail
+}
+
+/// Whether every task of `response` failed: there is nothing to print but the failure.
+pub fn all_failed(response: &Response) -> bool {
+    let failed = response.failed_tasks().count();
+    failed > 0 && failed == response.tasks().len()
+}
+
+/// The failure `response` ends a call in, when it reports one: its first error, as a
+/// partial failure unless every task failed (see [`Failure::of_tasks`]).
+pub fn response_failure(response: &Response) -> Option<Failure> {
+    let failed = response.failed_tasks().count();
+    response
+        .check()
+        .err()
+        .map(|first| Failure::from(&first).of_tasks(failed, response.tasks().len()))
+}
+
+/// Prints the answer to one call and concludes it: the whole response with `raw`, nothing
+/// when every task failed, and otherwise what `print` makes of it. The summary line goes to
+/// stderr whatever printing made of the answer: the call is over and paid for.
+pub fn answer(
+    shell: &mut Shell,
+    shape: &Shape,
+    response: Response,
+    raw: bool,
+    started: Instant,
+    print: impl FnOnce(&mut Shell, Response) -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    let summary = response_summary(&response, started.elapsed());
+    let failure = response_failure(&response);
+    let printed = if raw {
+        shape.print(shell, response.into_raw())
+    } else if all_failed(&response) {
+        Ok(())
+    } else {
+        print(shell, response)
+    };
+    shell.note(&summary);
+    conclude(shell, failure, printed)
+}
+
+/// Prints the values `--jq` gave: one JSON document each, or for a row format the rows they
+/// hold.
+pub fn values(
+    shell: &mut Shell,
+    format: Option<RowFormat>,
+    values: Vec<Value>,
+) -> Result<(), Failure> {
+    match format {
+        None => values.iter().try_for_each(|value| json(shell, value)),
+        Some(format) => {
+            let rows = values.into_iter().flat_map(rows).collect();
+            print_rows(shell, format, rows, None)
+        }
+    }
 }
 
 /// How a call ends once its output is printed: its failure when it has one, whatever

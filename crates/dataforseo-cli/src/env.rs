@@ -1,5 +1,6 @@
 //! What `dfs` takes from the environment it runs in: the variables it reads, the directory
-//! of its config file and that of its run ledger, and the settings only a test changes
+//! of its config file, that of its run ledger and that of its cache of reference lists,
+//! and the settings only a test changes
 //! (the API's address, the retry policy, the request timeout and the poll interval).
 //!
 //! [`Env::from_process`] reads the real process once. A test builds its own [`Env`], so
@@ -27,8 +28,8 @@ pub const CONFIG_DIR_VAR: &str = "DATAFORSEO_CONFIG_DIR";
 /// The variables `dfs` reads. Nothing else is taken from the process's environment.
 const VARIABLES: [&str; 3] = [LOGIN_VAR, PASSWORD_VAR, PROFILE_VAR];
 
-/// The folder `dfs` keeps its files in, inside the platform's per-user config and state
-/// directories.
+/// The folder `dfs` keeps its files in, inside the platform's per-user config, state and
+/// cache directories.
 const APP_DIR: &str = "dataforseo-cli";
 
 /// The run ledger's folder inside the app's state folder.

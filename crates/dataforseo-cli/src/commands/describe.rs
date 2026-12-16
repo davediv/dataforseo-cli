@@ -49,9 +49,11 @@ pub fn execute(args: DescribeArgs, shell: &mut Shell) -> Result<(), Failure> {
     output::print(shell, || readable(endpoint), || described(endpoint))
 }
 
-/// A polished command as one JSON object: `command`, `description`, `endpoint`, `kind`
-/// (`command`), its `flags`, the compact `fields` of its rows, each with the item field it
-/// comes `from`, and its `examples`.
+/// A polished command as one JSON object: `command`, `description`, `endpoint`, the
+/// `queue` it posts bulk runs to (null when it answers at once only), `answer_from` and
+/// `rows_from` for a command whose result is an answer with its sources (null otherwise),
+/// `kind` (`command`), its `flags`, the compact `fields` of its rows, each with the item
+/// field it comes `from`, and its `examples`.
 fn described_command(spec: &Spec) -> Value {
     let fields: Vec<Value> = spec
         .fields
@@ -106,15 +108,12 @@ fn readable_command(spec: &Spec) -> String {
     }
     text.push_str("; --full prints the complete result.\n\nFlags:\n");
     for flag in spec.flags() {
-        let mut name = flag["name"].as_str().unwrap_or_default().to_owned();
-        if let (true, Some(value)) = (name.starts_with("--"), flag["value"].as_str()) {
-            let _ = write!(name, " <{value}>");
+        let _ = write!(text, "\n  {}", flag.name);
+        if let (true, Some(value)) = (flag.long, &flag.value) {
+            let _ = write!(text, " <{value}>");
         }
-        let _ = writeln!(text, "\n  {name}");
-        text.push_str(&indented(
-            flag["about"].as_str().unwrap_or_default(),
-            "    ",
-        ));
+        text.push('\n');
+        text.push_str(&indented(flag.about.as_deref().unwrap_or_default(), "    "));
     }
     text.push_str("\nCompact fields:\n");
     let lines: Vec<Vec<String>> = spec

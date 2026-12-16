@@ -30,19 +30,18 @@ use std::time::Instant;
 use clap::{Args, CommandFactory, ValueEnum};
 use dataforseo_client::Method;
 use dataforseo_client::catalogue::Catalogue;
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::bulk::{self, POST_BATCH};
 use crate::cli::Cli;
 use crate::commands::serp;
-use crate::config::{MAX_CONCURRENCY, parse_max_cost};
 use crate::failure::Failure;
 use crate::output::{self, RowFormat};
 use crate::request::{self, Request};
-use crate::shape::{Shape, ShapeArgs};
+use crate::shape::{Shape, ShapeArgs, lookup};
 use crate::shell::Shell;
-use crate::workflow::{self, Options, Plan, Tasks};
-use crate::{credentials, lost};
+use crate::workflow::{self, Limits, Options, Plan, Tasks};
 
 /// Every polished command.
 pub static COMMANDS: &[&Spec] = &[
@@ -89,6 +88,20 @@ pub struct Field {
     pub about: &'static str,
 }
 
+/// One flag of a polished command, as its help lists it.
+#[derive(Debug, Serialize)]
+pub struct Flag {
+    /// `--name` for a flag, `<VALUE>` for an argument.
+    pub name: String,
+    /// The name of the value it takes, if any.
+    pub value: Option<String>,
+    /// What it does.
+    pub about: Option<String>,
+    /// Whether it is a flag, not an argument.
+    #[serde(skip)]
+    pub long: bool,
+}
+
 /// The polished command called `name`, such as `serp organic`.
 pub fn find(name: &str) -> Option<&'static Spec> {
     COMMANDS.iter().copied().find(|spec| spec.name == name)
@@ -115,20 +128,20 @@ impl Spec {
 
     /// The input a row of a bulk run carries: the value the command was given, from the
     /// task the ledger records for it.
-    pub fn input_of(&self, task: &Value) -> Value {
+    pub fn input_value(&self, task: &Value) -> Value {
         task.get(self.input)
             .cloned()
             .unwrap_or_else(|| task.clone())
     }
 
     /// The compact rows of a result's items (see [`Spec::rows_in`]).
-    pub fn compact_rows(&self, items: &[Value]) -> Vec<Value> {
+    fn compact_rows(&self, items: &[Value]) -> Vec<Value> {
         let Some(list) = self.rows_in else {
             return items.iter().map(|item| self.compact(item)).collect();
         };
         items
             .iter()
-            .filter_map(|item| dotted(item, list)?.as_array())
+            .filter_map(|item| lookup(item, list)?.as_array())
             .flatten()
             .enumerate()
             .map(|(index, entry)| {
@@ -142,11 +155,11 @@ impl Spec {
     }
 
     /// The answer text of a result's items, for a command that has one: the first item's.
-    pub fn answer_of(&self, items: &[Value]) -> Option<Value> {
+    fn answer_of(&self, items: &[Value]) -> Option<Value> {
         let path = self.answer?;
         items
             .iter()
-            .find_map(|item| dotted(item, path).filter(|answer| !answer.is_null()))
+            .find_map(|item| lookup(item, path).filter(|answer| !answer.is_null()))
             .cloned()
     }
 
@@ -164,21 +177,20 @@ impl Spec {
     }
 
     /// The compact row of one item: each field's value, null where the item has none.
-    pub fn compact(&self, item: &Value) -> Value {
+    fn compact(&self, item: &Value) -> Value {
         let row: Map<String, Value> = self
             .fields
             .iter()
             .map(|field| {
-                let value = dotted(item, field.from).cloned().unwrap_or(Value::Null);
+                let value = lookup(item, field.from).cloned().unwrap_or(Value::Null);
                 (field.name.to_owned(), value)
             })
             .collect();
         Value::Object(row)
     }
 
-    /// Its flags as its help lists them, from its clap definition: each with its name,
-    /// the name of its value, and what it does.
-    pub fn flags(&self) -> Vec<Value> {
+    /// Its flags as its help lists them, from its clap definition.
+    pub fn flags(&self) -> Vec<Flag> {
         let mut command = Cli::command();
         let mut found = Some(&mut command);
         for word in self.name.split(' ') {
@@ -195,20 +207,20 @@ impl Spec {
                     .get_value_names()
                     .and_then(|names| names.first())
                     .map(ToString::to_string);
-                let name = match argument.get_long() {
+                let long = argument.get_long();
+                let name = match long {
                     Some(long) => format!("--{long}"),
                     None => format!("<{}>", value.clone().unwrap_or_default()),
                 };
-                let about = argument.get_help().map(ToString::to_string);
-                json!({"name": name, "value": value, "about": about})
+                Flag {
+                    name,
+                    value,
+                    about: argument.get_help().map(ToString::to_string),
+                    long: long.is_some(),
+                }
             })
             .collect()
     }
-}
-
-/// The value at a dotted path, such as `rank_changes.previous_rank_absolute`.
-fn dotted<'v>(value: &'v Value, path: &str) -> Option<&'v Value> {
-    path.split('.').try_fold(value, |value, key| value.get(key))
 }
 
 /// The priority of queued tasks.
@@ -261,18 +273,8 @@ pub struct CallArgs {
     #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..))]
     pub wait_limit: Option<u64>,
 
-    /// With --input, how many requests to send at once, from 1 to 30. The concurrency
-    /// setting, 5 unless it is set, applies otherwise
-    #[arg(long, value_name = "N", requires = "input",
-          value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_CONCURRENCY)))]
-    pub concurrency: Option<u32>,
-
-    /// The most the run may cost, in USD. Once the cost the API reported reaches it, no
-    /// further request is sent: the run stops with exit 7, and `dfs runs resume` goes on
-    /// with a higher cap. The first request always goes. The cost-cap setting, 1 unless it
-    /// is set, applies otherwise
-    #[arg(long, value_name = "USD", value_parser = parse_max_cost)]
-    pub max_cost: Option<f64>,
+    #[command(flatten)]
+    pub limits: Limits,
 
     #[command(flatten)]
     pub shape: ShapeArgs,
@@ -292,9 +294,9 @@ pub fn run(
 ) -> Result<(), Failure> {
     let started = Instant::now();
     let shape = Shape::new(&args.shape)?;
-    let (values, bulk) = match (args.input.as_deref(), query) {
-        (Some(source), _) => (inputs(shell, source)?, true),
-        (None, Some(query)) => (vec![query.to_owned()], false),
+    let values = match (args.input.as_deref(), query) {
+        (Some(source), _) => inputs(shell, source)?,
+        (None, Some(query)) => vec![query.to_owned()],
         (None, None) => {
             return Err(Failure::usage(format!(
                 "`dfs {}` needs a query, or --input with one per line",
@@ -302,7 +304,8 @@ pub fn run(
             )));
         }
     };
-    let way = Way::of(spec, args, bulk)?;
+    let bulk = args.input.is_some();
+    let way = Way::of(spec, args)?;
     let base = base(shell)?;
     let mut tasks: Vec<Map<String, Value>> = values
         .into_iter()
@@ -310,14 +313,15 @@ pub fn run(
             let mut task = Map::new();
             task.insert(spec.input.to_owned(), value.into());
             task.extend(base.clone());
-            if way == Way::Queue && args.priority == Some(Priority::High) {
+            // `--priority` queues the tasks (see [`Way::of`]).
+            if args.priority == Some(Priority::High) {
                 task.insert("priority".to_owned(), HIGH_PRIORITY.into());
             }
             task
         })
         .collect();
     let path = match way {
-        Way::Queue => spec.queue.unwrap_or(spec.endpoint),
+        Way::Queue(queue) => queue,
         Way::Live => spec.endpoint,
     };
     let request = Request {
@@ -325,44 +329,27 @@ pub fn run(
         path: path.to_owned(),
         body: None,
     };
-    if args.dry_run && (bulk || way == Way::Queue) {
-        let batch = if way == Way::Queue { POST_BATCH } else { 1 };
-        return bulk::dry_run(shell, &shape, &request, tasks, batch);
-    }
+    let options = Options {
+        raw: args.raw,
+        full: args.full,
+        wait_limit: args.wait_limit,
+        limits: args.limits,
+        command: Some(spec),
+    };
     match way {
-        Way::Queue => {
+        Way::Queue(_) if args.dry_run => bulk::dry_run(shell, &shape, &request, tasks, POST_BATCH),
+        Way::Queue(_) => {
             let plan = Plan::new(Catalogue::embedded(), path, None)?;
-            let options = Options {
-                raw: args.raw,
-                full: true,
-                wait_limit: args.wait_limit,
-                concurrency: args.concurrency,
-                max_cost: args.max_cost,
-                command: Some(spec),
-                compact: !args.full,
-            };
-            let inputs = tasks.iter().cloned().map(Value::Object).collect();
-            let tasks = Tasks {
-                inputs,
-                tasks,
-                bulk,
-            };
+            let tasks = Tasks { tasks, bulk };
             workflow::run(shell, &shape, plan, tasks, options, started)
         }
+        Way::Live if bulk && args.dry_run => bulk::dry_run(shell, &shape, &request, tasks, 1),
         Way::Live if bulk => {
             let live = bulk::Live {
                 path: path.to_owned(),
                 endpoint: path.to_owned(),
-                inputs: tasks.iter().cloned().map(Value::Object).collect(),
-                tasks,
-                raw: args.raw,
-                concurrency: args.concurrency,
-                max_cost: args.max_cost,
-                retry_lost: true,
-                command: Some(spec),
-                compact: !args.full,
             };
-            bulk::live(shell, &shape, live, started)
+            bulk::live(shell, &shape, live, tasks, &options, started)
         }
         Way::Live => {
             let task = tasks.pop().unwrap_or_default();
@@ -383,21 +370,21 @@ const HIGH_PRIORITY: u8 = 2;
 enum Way {
     /// Each task as one Live request, which answers at once.
     Live,
-    /// Posted to the Standard queue, then collected once ready.
-    Queue,
+    /// Posted to the Standard queue at this task-post endpoint, then collected once ready.
+    Queue(&'static str),
 }
 
 impl Way {
     /// The way to send: `--live` or `--queue` (or `--priority`, which only queued tasks
-    /// have) when given; else the queue for a bulk run on an endpoint that has one, and Live
-    /// for a single input or an endpoint that answers at once only.
-    fn of(spec: &Spec, args: &CallArgs, bulk: bool) -> Result<Self, Failure> {
+    /// have) when given; else the queue for a bulk run (`--input`) on an endpoint that has
+    /// one, and Live for a single input or an endpoint that answers at once only.
+    fn of(spec: &Spec, args: &CallArgs) -> Result<Self, Failure> {
         if args.live {
             return Ok(Self::Live);
         }
         let asked = args.queue || args.priority.is_some();
         match spec.queue {
-            Some(_) if asked || bulk => Ok(Self::Queue),
+            Some(queue) if asked || args.input.is_some() => Ok(Self::Queue(queue)),
             None if asked => Err(Failure::usage(format!(
                 "`dfs {}` cannot queue its tasks: {} answers at once only",
                 spec.name, spec.endpoint
@@ -446,37 +433,24 @@ fn call(
     started: Instant,
 ) -> Result<(), Failure> {
     if args.dry_run {
-        let planned = request::planned(shell, request)?;
-        return shape.print(shell, planned);
+        return request::dry_run(shell, shape, request);
     }
-    let client = credentials::client(shell)?;
-    let sent = lost::send_live(
-        &client,
-        request.method,
-        &request.path,
-        request.body.as_ref(),
-    );
-    let response = shell.block_on(sent)??;
-    let summary = output::response_summary(&response, started.elapsed());
-    let tasks = response.tasks().len();
-    let failed = response.failed_tasks().count();
-    let failure = response
-        .check()
-        .err()
-        .map(|first| Failure::from(&first).of_tasks(failed, tasks));
-
-    let printed = if args.raw {
-        shape.print(shell, response.into_raw())
-    } else if failed > 0 && failed == tasks {
-        Ok(())
-    } else if args.full {
-        shape.print(shell, Value::Array(output::results(response)))
-    } else {
-        let items = output::rows(Value::Array(output::results(response)));
-        print_result(shell, shape, spec, &items)
-    };
-    shell.note(&summary);
-    output::conclude(shell, failure, printed)
+    let response = request::send(shell, request, true)?;
+    output::answer(
+        shell,
+        shape,
+        response,
+        args.raw,
+        started,
+        |shell, response| {
+            let results = Value::Array(output::results(response));
+            if args.full {
+                shape.print(shell, results)
+            } else {
+                print_result(shell, shape, spec, &output::rows(results))
+            }
+        },
+    )
 }
 
 /// Prints the items of a single call in a command's compact form: its rows as
@@ -494,13 +468,10 @@ pub fn print_result(
 ) -> Result<(), Failure> {
     let rows = spec.compact_rows(items);
     if spec.answer.is_none() {
-        return print_compact(shell, shape, rows, &spec.columns());
+        return print_compact(shell, shape, rows, spec.columns());
     }
     let answer = spec.answer_of(items);
-    let rows: Vec<Value> = rows.into_iter().map(|row| shape.keep(row)).collect();
-    let columns = shape
-        .columns()
-        .map_or_else(|| spec.columns(), <[String]>::to_vec);
+    let (rows, columns) = kept(shape, rows, spec.columns());
     if shell.readable() && !shape.has_jq() {
         let mut text = answer
             .as_ref()
@@ -531,15 +502,7 @@ pub fn print_result(
         }
         format => {
             let values = shape.filter(json!({"answer": answer, "sources": rows}))?;
-            match format {
-                None => values
-                    .iter()
-                    .try_for_each(|value| output::json(shell, value)),
-                Some(format) => {
-                    let rows = values.into_iter().flat_map(output::rows).collect();
-                    output::print_rows(shell, format, rows, None)
-                }
-            }
+            output::values(shell, format, values)
         }
     }
 }
@@ -547,39 +510,34 @@ pub fn print_result(
 /// Prints compact rows: as a table on a terminal and as JSON otherwise, unless `--format`
 /// names another format. The table's columns are `columns`, or those `--fields` keeps;
 /// `--jq` runs over the rows as a whole.
-pub fn print_compact(
+fn print_compact(
     shell: &mut Shell,
     shape: &Shape,
     rows: Vec<Value>,
-    columns: &[String],
+    columns: Vec<String>,
 ) -> Result<(), Failure> {
-    let format = match shell.options().format {
-        None if shell.stdout_is_terminal() => Some(RowFormat::Table),
-        format => RowFormat::of(format),
+    let format = if shell.readable() {
+        Some(RowFormat::Table)
+    } else {
+        RowFormat::of(shell.options().format)
     };
     if shape.has_jq() {
         let values = shape.apply(Value::Array(rows))?;
-        return match format {
-            None => values
-                .iter()
-                .try_for_each(|value| output::json(shell, value)),
-            Some(format) => {
-                let rows = values.into_iter().flat_map(output::rows).collect();
-                output::print_rows(shell, format, rows, None)
-            }
-        };
+        return output::values(shell, format, values);
     }
-    let (rows, columns) = match shape.columns() {
-        Some(fields) => {
-            let rows = rows.into_iter().map(|row| shape.keep(row)).collect();
-            (rows, fields.to_vec())
-        }
-        None => (rows, columns.to_vec()),
-    };
+    let (rows, columns) = kept(shape, rows, columns);
     match format {
         None => output::json(shell, &Value::Array(rows)),
         Some(format) => output::print_rows(shell, format, rows, Some(&columns)),
     }
+}
+
+/// Rows as `--fields` keeps them, and the columns to show them in: those `--fields` names,
+/// else `columns`.
+fn kept(shape: &Shape, rows: Vec<Value>, columns: Vec<String>) -> (Vec<Value>, Vec<String>) {
+    let rows = rows.into_iter().map(|row| shape.keep(row)).collect();
+    let columns = shape.columns().map_or(columns, <[String]>::to_vec);
+    (rows, columns)
 }
 
 #[cfg(test)]
@@ -611,8 +569,7 @@ mod tests {
     /// The way `spec` sends with these flags.
     fn way(spec: &Spec, flags: &[&str]) -> Result<Way, Failure> {
         let flags = Flags::try_parse_from([&["test"], flags].concat()).expect("valid flags");
-        let bulk = flags.call.input.is_some();
-        Way::of(spec, &flags.call, bulk)
+        Way::of(spec, &flags.call)
     }
 
     #[test]
@@ -620,16 +577,19 @@ mod tests {
         assert_eq!(way(&serp::ORGANIC, &[]).ok(), Some(Way::Live));
         assert_eq!(
             way(&serp::ORGANIC, &["--input", "f"]).ok(),
-            Some(Way::Queue)
+            Some(Way::Queue("serp/google/organic/task_post"))
         );
         assert_eq!(
             way(&serp::ORGANIC, &["--input", "f", "--live"]).ok(),
             Some(Way::Live)
         );
-        assert_eq!(way(&serp::ORGANIC, &["--queue"]).ok(), Some(Way::Queue));
+        assert_eq!(
+            way(&serp::ORGANIC, &["--queue"]).ok(),
+            Some(Way::Queue("serp/google/organic/task_post"))
+        );
         assert_eq!(
             way(&serp::ORGANIC, &["--priority", "high"]).ok(),
-            Some(Way::Queue)
+            Some(Way::Queue("serp/google/organic/task_post"))
         );
     }
 

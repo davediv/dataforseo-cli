@@ -7,27 +7,18 @@ mod support;
 use std::sync::{Arc, Mutex};
 
 use dataforseo_cli::ledger::RunStatus;
-use serde_json::{Value, json};
-use support::{Dfs, LIVE, LIVE_PATH, TASK_POST, TASK_POST_PATH, block_on, ok, requests};
+use serde_json::json;
+use support::{
+    Dfs, LIVE, LIVE_PATH, Posts, ReadyResult, TASK_POST, TASK_POST_PATH, block_on, body_of,
+    keywords, ok, requests, requests_at,
+};
 use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
-/// The input lines of `count` keywords, `kw0` on.
-fn keywords(count: usize) -> String {
-    (0..count)
-        .map(|n| format!("{{\"keyword\":\"kw{n}\"}}\n"))
-        .collect()
-}
-
-fn body_of(request: &Request) -> Value {
-    serde_json::from_slice(&request.body).expect("the body is JSON")
-}
-
 /// The keywords of each task post `server` received, post by post.
 fn posts(server: &MockServer) -> Vec<Vec<String>> {
-    requests(server)
+    requests_at(server, TASK_POST_PATH)
         .iter()
-        .filter(|request| request.url.path() == TASK_POST_PATH)
         .map(|request| {
             body_of(request)
                 .as_array()
@@ -39,65 +30,18 @@ fn posts(server: &MockServer) -> Vec<Vec<String>> {
         .collect()
 }
 
-/// Answers a task post, each task costing `per_task` USD.
-struct Posts {
-    per_task: f64,
-    made: Mutex<usize>,
-}
-
-impl Respond for Posts {
-    fn respond(&self, request: &Request) -> ResponseTemplate {
-        let mut made = self.made.lock().unwrap();
-        let tasks: Vec<Value> = body_of(request)
-            .as_array()
-            .expect("a list")
-            .iter()
-            .map(|task| {
-                *made += 1;
-                json!({
-                    "id": format!("task-{made}-{}", task["keyword"].as_str().unwrap_or_default()),
-                    "status_code": 20100,
-                    "status_message": "Task Created.",
-                    "cost": self.per_task,
-                    "data": task,
-                    "result": null,
-                })
-            })
-            .collect();
-        ok(json!({"status_code": 20000, "status_message": "Ok.", "tasks": tasks}))
-    }
-}
-
-/// Answers a task's trimmed result with one item.
-struct Ready;
-
-impl Respond for Ready {
-    fn respond(&self, request: &Request) -> ResponseTemplate {
-        let id = request.url.path().rsplit('/').next().unwrap_or_default();
-        ok(json!({
-            "id": id.trim_end_matches(".ai"),
-            "status_code": 20000,
-            "status_message": "Ok.",
-            "items": [{"type": "organic", "rank_absolute": 1}],
-        }))
-    }
-}
-
 /// A server whose task posts cost `per_task` USD a task, and whose results are ready.
 fn queue_server(per_task: f64) -> MockServer {
     block_on(async {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path(TASK_POST_PATH))
-            .respond_with(Posts {
-                per_task,
-                made: Mutex::new(0),
-            })
+            .respond_with(Posts::costing(per_task))
             .mount(&server)
             .await;
         Mock::given(method("GET"))
             .and(path_regex("^/v3/serp/google/organic/task_get/"))
-            .respond_with(Ready)
+            .respond_with(ReadyResult)
             .mount(&server)
             .await;
         server
@@ -308,6 +252,8 @@ fn account_limit() -> ResponseTemplate {
     }))
 }
 
+/// Checks that `ran` ended in the account's own cost limit (`40203`): exit 4, and a message
+/// that points to the DataForSEO dashboard.
 fn assert_account_limit(ran: &support::Ran) {
     assert_eq!(ran.code, 4, "{}", ran.stderr);
     let error = ran.last_error();
@@ -366,6 +312,7 @@ impl Respond for Live {
     }
 }
 
+/// A server whose Live calls cost `cost` USD each, and the keywords sent to it, in order.
 fn live_server(cost: f64) -> (MockServer, Arc<Mutex<Vec<String>>>) {
     let sent = Arc::new(Mutex::new(Vec::new()));
     let server = block_on(async {

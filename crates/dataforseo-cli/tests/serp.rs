@@ -5,15 +5,13 @@
 mod support;
 
 use serde_json::{Value, json};
-use support::{Dfs, block_on, ok, requests};
+use support::{Dfs, LIVE_PATH, block_on, body_of, ok, requests, serp};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer};
 
-const ORGANIC_PATH: &str = "/v3/serp/google/organic/live/advanced";
-
 /// The complete response of a SERP call with an organic result and a box without a URL
 /// or a description.
-fn serp() -> Value {
+fn serp_response() -> Value {
     json!({
         "version": "0.1.20250101",
         "status_code": 20000,
@@ -54,33 +52,22 @@ fn serp() -> Value {
     })
 }
 
+/// A server answering every organic search with [`serp_response`].
 fn server() -> MockServer {
     block_on(async {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
-            .and(path(ORGANIC_PATH))
-            .respond_with(ok(serp()))
+            .and(path(LIVE_PATH))
+            .respond_with(ok(serp_response()))
             .mount(&server)
             .await;
         server
     })
 }
 
-const SEARCH: [&str; 7] = [
-    "serp",
-    "organic",
-    "rust cli",
-    "--location",
-    "2840",
-    "--language",
-    "en",
-];
-
 /// `dfs serp organic "rust cli" --location 2840 --language en` and `extra`.
 fn organic(dfs: &Dfs, extra: &[&str]) -> support::Ran {
-    let mut arguments = SEARCH.to_vec();
-    arguments.extend_from_slice(extra);
-    dfs.run(&arguments)
+    serp(dfs, &["organic", "rust cli"], extra)
 }
 
 /// The rows of the mock response as the command prints them, in JSON.
@@ -105,10 +92,10 @@ fn piped_rows_are_json_with_the_six_keys_and_null_where_a_value_is_absent() {
     assert_eq!(requests.len(), 1);
     assert_eq!(
         requests[0].url.path(),
-        ORGANIC_PATH,
+        LIVE_PATH,
         "the complete response, never the trimmed one"
     );
-    let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    let body = body_of(&requests[0]);
     assert_eq!(
         body,
         json!([{"keyword": "rust cli", "location_code": 2840, "language_code": "en"}])
@@ -151,11 +138,11 @@ fn full_prints_the_complete_result_and_raw_the_envelope() {
 
     let full = organic(&dfs, &["--full"]);
     assert_eq!(full.code, 0, "{}", full.stderr);
-    assert_eq!(full.json(), serp()["tasks"][0]["result"]);
+    assert_eq!(full.json(), serp_response()["tasks"][0]["result"]);
 
     let raw = organic(&dfs, &["--raw"]);
     assert_eq!(raw.code, 0, "{}", raw.stderr);
-    assert_eq!(raw.json(), serp());
+    assert_eq!(raw.json(), serp_response());
 }
 
 #[test]
@@ -207,7 +194,7 @@ fn a_dry_run_prints_the_request_and_sends_nothing() {
 
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     let planned = ran.json();
-    assert_eq!(planned["path"], ORGANIC_PATH);
+    assert_eq!(planned["path"], LIVE_PATH);
     assert_eq!(
         planned["body"],
         json!([{

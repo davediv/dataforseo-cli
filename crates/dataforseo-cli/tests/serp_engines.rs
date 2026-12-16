@@ -4,9 +4,9 @@
 mod support;
 
 use serde_json::{Value, json};
-use support::{Dfs, block_on, ok, requests};
+use support::{Dfs, Posts, block_on, ok, requests, serp};
 use wiremock::matchers::{method, path, path_regex};
-use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+use wiremock::{Mock, MockServer};
 
 /// The keys of a compact organic row, in order.
 const KEYS: [&str; 6] = ["rank", "type", "title", "url", "domain", "description"];
@@ -43,31 +43,6 @@ fn result(engine: &str) -> Value {
     }])
 }
 
-/// Answers each task post with one task per task posted.
-struct Posts;
-
-impl Respond for Posts {
-    fn respond(&self, request: &Request) -> ResponseTemplate {
-        let body: Value = serde_json::from_slice(&request.body).expect("JSON");
-        let tasks: Vec<Value> = body
-            .as_array()
-            .expect("a list")
-            .iter()
-            .map(|task| {
-                json!({
-                    "id": format!("task-{}", task["keyword"].as_str().unwrap_or_default()),
-                    "status_code": 20100,
-                    "status_message": "Task Created.",
-                    "cost": 0.0006,
-                    "data": task,
-                    "result": null,
-                })
-            })
-            .collect();
-        ok(json!({"status_code": 20000, "status_message": "Ok.", "tasks": tasks}))
-    }
-}
-
 /// A server with each engine's organic endpoints and its own location and language lists.
 fn api() -> MockServer {
     block_on(async {
@@ -80,7 +55,7 @@ fn api() -> MockServer {
                 .await;
             Mock::given(method("POST"))
                 .and(path(format!("/v3/serp/{engine}/organic/task_post")))
-                .respond_with(Posts)
+                .respond_with(Posts::default())
                 .mount(&server)
                 .await;
             Mock::given(method("GET"))
@@ -121,18 +96,7 @@ fn paths(server: &MockServer) -> Vec<String> {
 
 /// `dfs serp organic x` on `engine` with codes, and `extra`.
 fn on(dfs: &Dfs, engine: &str, extra: &[&str]) -> support::Ran {
-    let mut arguments = vec![
-        "serp",
-        "organic",
-        "--engine",
-        engine,
-        "--location",
-        "2840",
-        "--language",
-        "en",
-    ];
-    arguments.extend_from_slice(extra);
-    dfs.run(&arguments)
+    serp(dfs, &["organic", "--engine", engine], extra)
 }
 
 #[test]

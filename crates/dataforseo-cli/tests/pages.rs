@@ -5,19 +5,14 @@
 mod support;
 
 use serde_json::{Value, json};
-use support::{Dfs, block_on, ok, requests};
+use support::{Dfs, LIVE, block_on, body_of, ok, requests};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
+/// The endpoints these tests page through: two paged by offset, one by a token.
 const RANKED: &str = "dataforseo_labs/google/ranked_keywords/live";
 const IDEAS: &str = "dataforseo_labs/google/keyword_ideas/live";
 const BACKLINKS: &str = "backlinks/backlinks/live";
-const SERP: &str = "serp/google/organic/live/advanced";
-
-fn body_of(request: &Request) -> Value {
-    serde_json::from_slice(&request.body).expect("the body is JSON")
-}
-
 /// An endpoint holding `total` rows, each page costing `cost` USD. With a `token`, each
 /// result carries a continuation token of that name, which names where the next page
 /// starts, and a request that carries one starts there.
@@ -358,7 +353,7 @@ fn serp_depth_is_sent_as_given_in_one_request() {
         server
     });
 
-    let ran = Dfs::signed_in_at(&server).run(&["api", SERP, "keyword=rust", "depth=200"]);
+    let ran = Dfs::signed_in_at(&server).run(&["api", LIVE, "keyword=rust", "depth=200"]);
 
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     let pages = pages(&server);

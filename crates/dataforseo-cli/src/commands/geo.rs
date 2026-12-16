@@ -8,11 +8,12 @@
 //! A terminal gets a table; a pipe gets a JSON array, empty when nothing matches.
 
 use clap::{Args, ValueEnum};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::failure::Failure;
 use crate::output::{self, RowFormat};
-use crate::reference;
+use crate::reference::{self, List};
+use crate::shape::select_row;
 use crate::shell::Shell;
 
 /// A search engine whose lists are searched.
@@ -29,7 +30,7 @@ pub enum Engine {
 
 impl Engine {
     /// The engine as the API's paths name it.
-    pub fn name(self) -> &'static str {
+    const fn name(self) -> &'static str {
         match self {
             Self::Google => "google",
             Self::Bing => "bing",
@@ -57,71 +58,28 @@ pub struct LookupArgs {
     pub refresh: bool,
 }
 
-/// A kind of reference list: what it lists, and the fields a lookup shows of each entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum List {
-    Locations,
-    Languages,
-}
-
-impl List {
-    /// The reference endpoint of this list for `engine`.
-    pub fn path(self, engine: Engine) -> String {
-        let kind = match self {
-            Self::Locations => "locations",
-            Self::Languages => "languages",
-        };
-        format!("serp/{}/{kind}", engine.name())
-    }
-
-    /// The field of an entry's name.
-    pub const fn name_field(self) -> &'static str {
-        match self {
-            Self::Locations => "location_name",
-            Self::Languages => "language_name",
-        }
-    }
-
-    /// The field of an entry's code.
-    pub const fn code_field(self) -> &'static str {
-        match self {
-            Self::Locations => "location_code",
-            Self::Languages => "language_code",
-        }
-    }
-
-    /// The fields a lookup prints of each entry, in order: the name, the code, and for a
-    /// location its country and type.
-    const fn shown(self) -> &'static [&'static str] {
-        match self {
-            Self::Locations => &[
-                "location_name",
-                "location_code",
-                "country_iso_code",
-                "location_type",
-            ],
-            Self::Languages => &["language_name", "language_code"],
-        }
-    }
-
-    /// What the list holds, for messages.
-    const fn noun(self) -> &'static str {
-        match self {
-            Self::Locations => "location",
-            Self::Languages => "language",
-        }
+/// The fields a lookup prints of each entry of `list`, in order: the name, the code, and for
+/// a location its country and type.
+const fn shown(list: List) -> &'static [&'static str] {
+    match list {
+        List::Locations => &[
+            "location_name",
+            "location_code",
+            "country_iso_code",
+            "location_type",
+        ],
+        List::Languages => &["language_name", "language_code"],
     }
 }
 
 /// Runs `dfs locations` or `dfs languages`.
 pub fn execute(list: List, args: LookupArgs, shell: &mut Shell) -> Result<(), Failure> {
-    let path = list.path(args.engine);
+    let path = list.path(args.engine.name());
     let entries = reference::rows(shell, &path, args.refresh)?;
-    let rows: Vec<Value> =
-        reference::matching(&entries, list.name_field(), list.code_field(), &args.name)
-            .into_iter()
-            .map(|entry| shown(list, entry))
-            .collect();
+    let rows: Vec<Value> = reference::matching(&entries, list, &args.name)
+        .into_iter()
+        .map(|entry| select_row(entry, shown(list)))
+        .collect();
     if rows.is_empty() {
         shell.note(&format!(
             "No {} of {} matches {:?}.",
@@ -137,17 +95,4 @@ pub fn execute(list: List, args: LookupArgs, shell: &mut Shell) -> Result<(), Fa
         return output::print_rows(shell, RowFormat::Table, rows, None);
     }
     output::data(shell, Value::Array(rows))
-}
-
-/// The fields of an entry a lookup prints.
-fn shown(list: List, entry: &Value) -> Value {
-    let fields: Map<String, Value> = list
-        .shown()
-        .iter()
-        .map(|&field| {
-            let value = entry.get(field).cloned().unwrap_or(Value::Null);
-            (field.to_owned(), value)
-        })
-        .collect();
-    Value::Object(fields)
 }

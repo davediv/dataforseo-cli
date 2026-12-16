@@ -11,13 +11,16 @@ pub fn timestamp(seconds: u64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
+/// A time in seconds since the Unix epoch; the epoch for a time before it.
+pub fn unix_seconds(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
 /// A time as the API's date-time parameters take it, such as `2026-12-15 06:07:03 +00:00`.
 /// A time before the Unix epoch is the epoch.
 pub fn api_datetime(time: SystemTime) -> String {
-    let seconds = time
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs());
-    let (year, month, day, hour, minute, second) = utc(seconds);
+    let (year, month, day, hour, minute, second) = utc(unix_seconds(time));
     format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} +00:00")
 }
 

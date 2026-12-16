@@ -19,6 +19,7 @@ fn found(arguments: &[&str]) -> Vec<Value> {
         .clone()
 }
 
+/// The endpoint path of each search result, in order.
 fn paths(results: &[Value]) -> Vec<&str> {
     results
         .iter()

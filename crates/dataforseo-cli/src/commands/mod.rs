@@ -13,6 +13,7 @@ pub mod serp;
 
 use crate::cli::Command;
 use crate::failure::Failure;
+use crate::reference::List;
 use crate::shell::Shell;
 
 /// Runs a command.
@@ -23,8 +24,8 @@ pub fn execute(command: Command, shell: &mut Shell) -> Result<(), Failure> {
         Command::Auth(command) => auth::execute(command, shell),
         Command::Config(command) => config::execute(command, shell),
         Command::Describe(args) => describe::execute(args, shell),
-        Command::Languages(args) => geo::execute(geo::List::Languages, args, shell),
-        Command::Locations(args) => geo::execute(geo::List::Locations, args, shell),
+        Command::Languages(args) => geo::execute(List::Languages, args, shell),
+        Command::Locations(args) => geo::execute(List::Locations, args, shell),
         Command::Runs(command) => runs::execute(command, shell),
         Command::Search(args) => search::execute(args, shell),
         Command::Serp(command) => serp::execute(command, shell),

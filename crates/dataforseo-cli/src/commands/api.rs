@@ -35,15 +35,14 @@ use dataforseo_client::{Method, Response, bare_path, trimmed_path, untrimmed_pat
 use serde_json::{Map, Value};
 
 use crate::bulk::{self, Line};
-use crate::config::{MAX_CONCURRENCY, parse_max_cost};
 use crate::exit::FailureKind;
 use crate::failure::Failure;
 use crate::pages::{self, PAGE, Pages, Paging};
-use crate::request::Request;
+use crate::request::{self, Request};
 use crate::shape::{Shape, ShapeArgs};
-use crate::shell::Shell;
-use crate::workflow::{self, Options, Plan, Tasks};
-use crate::{credentials, lost, output, request, suggest};
+use crate::shell::{self, Shell};
+use crate::workflow::{self, Limits, Options, Plan, Tasks};
+use crate::{credentials, output, suggest};
 
 /// The flags of `dfs api`.
 #[derive(Debug, Args)]
@@ -75,21 +74,11 @@ pub struct ApiArgs {
     /// task_post endpoint the tasks are posted 100 to a request and collected as --wait
     /// does; on any other they are sent as parallel Live requests. Rows stream as NDJSON in
     /// the order the tasks complete, each with its input under `input`
-    #[arg(long, value_name = "FILE")]
+    #[arg(long, value_name = "FILE|-")]
     pub input: Option<String>,
 
-    /// With --input, how many requests to send at once, from 1 to 30. The concurrency
-    /// setting, 5 unless it is set, applies otherwise
-    #[arg(long, value_name = "N", requires = "input",
-          value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_CONCURRENCY)))]
-    pub concurrency: Option<u32>,
-
-    /// The most the run may cost, in USD. Once the cost the API reported reaches it, no
-    /// further request is sent: the run stops with exit 7, and `dfs runs resume` goes on
-    /// with a higher cap. The first request always goes. The cost-cap setting, 1 unless it
-    /// is set, applies otherwise
-    #[arg(long, value_name = "USD", value_parser = parse_max_cost)]
-    pub max_cost: Option<f64>,
+    #[command(flatten)]
+    pub limits: Limits,
 
     /// Print the entire API response as it was sent, envelope included, instead of the
     /// result alone
@@ -166,7 +155,6 @@ pub fn execute(args: ApiArgs, shell: &mut Shell) -> Result<(), Failure> {
     let catalogue = Catalogue::embedded();
     let endpoint = catalogue.get(path);
     let queued = endpoint.is_some_and(|endpoint| endpoint.kind() == Kind::TaskPost);
-    let live = endpoint.is_some_and(|endpoint| endpoint.kind() == Kind::Live);
     // `--input` on a task-post endpoint runs the workflow as `--wait` does.
     let plan = (args.wait || (queued && args.input.is_some()))
         .then(|| Plan::new(catalogue, path, args.result.as_deref()))
@@ -201,10 +189,8 @@ pub fn execute(args: ApiArgs, shell: &mut Shell) -> Result<(), Failure> {
         raw: args.raw,
         full: args.full,
         wait_limit: args.wait_limit,
-        concurrency: args.concurrency,
-        max_cost: args.max_cost,
+        limits: args.limits,
         command: None,
-        compact: false,
     };
     if let Some(source) = args.input.as_deref() {
         let tasks = bulk_tasks(shell, endpoint, source, request.body.take())?;
@@ -219,162 +205,125 @@ pub fn execute(args: ApiArgs, shell: &mut Shell) -> Result<(), Failure> {
                     path: request.path,
                     endpoint: endpoint
                         .map_or_else(|| bare_path(path).to_owned(), |e| e.path().to_owned()),
-                    inputs: tasks.inputs,
-                    tasks: tasks.tasks,
-                    raw: args.raw,
-                    concurrency: args.concurrency,
-                    max_cost: args.max_cost,
-                    retry_lost: live,
-                    command: None,
-                    compact: false,
                 };
-                bulk::live(shell, &shape, live, started)
+                bulk::live(shell, &shape, live, tasks.tasks, &options, started)
             }
         };
     }
     if args.dry_run {
-        return dry_run(shell, &shape, &request);
+        return request::dry_run(shell, &shape, &request);
     }
     if let Some(plan) = plan {
         let tasks = Tasks::of_body(request.body)?;
         return workflow::run(shell, &shape, plan, tasks, options, started);
     }
     if let Some(paging) = paging {
-        let call = Paged {
-            path: &request.path,
-            paging: &paging,
-            options,
-            retry_lost: live,
-        };
-        return call.send(shell, &shape, started);
+        return paged(shell, &shape, &request.path, &paging, &options, started);
     }
 
-    let client = credentials::client(shell)?;
-    let body = request.body.as_ref();
-    let response = shell.block_on(async {
-        if live {
-            // A Live call that got no reply left nothing behind on the API's side.
-            lost::send_live(&client, request.method, &request.path, body).await
-        } else {
-            client.request(request.method, &request.path, body).await
-        }
-    })??;
-    let tasks = response.tasks().len();
-    let failed = response.failed_tasks().count();
-    let summary = output::response_summary(&response, started.elapsed());
-    let failure = response
-        .check()
-        .err()
-        .map(|first| Failure::from(&first).of_tasks(failed, tasks));
+    call(shell, &shape, &request, endpoint, args.raw, started)
+}
 
-    let queued = endpoint.is_some_and(|endpoint| endpoint.kind() == Kind::TaskPost);
-    let printed = if args.raw {
-        shape.print(shell, response.into_raw())
-    } else if failed > 0 && failed == tasks {
-        Ok(())
-    } else if queued {
-        shape.print(shell, task_ids(&response))
-    } else {
-        shape.print(shell, Value::Array(output::results(response)))
+/// Sends one request and prints its answer: the results, the ids of the tasks a task-post
+/// endpoint queued, or the whole response with `raw`.
+fn call(
+    shell: &mut Shell,
+    shape: &Shape,
+    request: &Request,
+    endpoint: Option<&Endpoint>,
+    raw: bool,
+    started: Instant,
+) -> Result<(), Failure> {
+    let kind = endpoint.map(Endpoint::kind);
+    let response = request::send(shell, request, kind == Some(Kind::Live))?;
+    output::answer(shell, shape, response, raw, started, |shell, response| {
+        if kind == Some(Kind::TaskPost) {
+            shape.print(shell, task_ids(&response))
+        } else {
+            shape.print(shell, Value::Array(output::results(response)))
+        }
+    })
+}
+
+/// Asks `path` for the pages of a call that asks for more rows than one page, one after
+/// another (see [`pages::fetch`]), under the cost cap, and prints the rows of every page as
+/// one result. A page that fails after the first, or the cost cap, stops the paging: the
+/// rows of the pages before it are printed, and the command ends in that failure, or
+/// exits 7.
+fn paged(
+    shell: &mut Shell,
+    shape: &Shape,
+    path: &str,
+    paging: &Paging,
+    options: &Options,
+    started: Instant,
+) -> Result<(), Failure> {
+    let (settings, credentials) = workflow::settings(shell, options)?;
+    let sandbox = shell.options().sandbox;
+    let client = credentials::connect(shell, credentials, sandbox)?;
+    shell.note(&format!(
+        "asking for {} rows in pages of up to {PAGE}",
+        paging.wanted()
+    ));
+    let fetched = pages::fetch(&client, path, paging, settings.cost_cap);
+    let pages = shell::block_on(fetched)??;
+    let Some(first) = pages.responses.first() else {
+        return Err(Failure::unexpected("the paging sent no request"));
     };
-    // The call is over and paid for: its summary and its outcome are told whatever
-    // printing made of it.
+
+    let summary = output::summary_line(
+        first,
+        &output::counted(pages.responses.len(), "page"),
+        usize::try_from(pages.rows).unwrap_or(usize::MAX),
+        pages.cost,
+        started.elapsed(),
+    );
+    let all_failed = output::all_failed(first);
+    let failure = output::response_failure(first)
+        .or_else(|| {
+            pages
+                .capped
+                .then(|| cost_cap_failure(paging, &pages, settings.cost_cap))
+        })
+        .or(pages.stopped);
+    let printed = if options.raw {
+        let raw = pages.responses.into_iter().map(Response::into_raw);
+        shape.print(shell, Value::Array(raw.collect()))
+    } else if all_failed {
+        Ok(())
+    } else {
+        let results = pages::merged(pages.responses, paging.token());
+        shape.print(shell, Value::Array(results))
+    };
     shell.note(&summary);
     output::conclude(shell, failure, printed)
 }
 
-/// A call that asks for more rows than one page.
-struct Paged<'a> {
-    path: &'a str,
-    paging: &'a Paging,
-    options: Options,
-    /// Send a page whose reply was lost once more, as a Live call is.
-    retry_lost: bool,
-}
-
-impl Paged<'_> {
-    /// Asks for the call's pages one after another (see [`pages::fetch`]), under the cost
-    /// cap, and prints the rows of every page as one result. A page that fails after the
-    /// first, or the cost cap, stops the paging: the rows of the pages before it are printed,
-    /// and the command ends in that failure, or exits 7.
-    fn send(&self, shell: &mut Shell, shape: &Shape, started: Instant) -> Result<(), Failure> {
-        let (settings, credentials) = workflow::settings(shell, &self.options)?;
-        let sandbox = shell.options().sandbox;
-        let client = credentials::connect(shell, credentials, sandbox)?;
-        shell.note(&format!(
-            "asking for {} rows in pages of up to {PAGE}",
-            self.paging.wanted()
-        ));
-        let fetched = pages::fetch(
-            &client,
-            self.path,
-            self.paging,
-            settings.cost_cap,
-            self.retry_lost,
-        );
-        let pages = shell.block_on(fetched)??;
-        let Some(first) = pages.responses.first() else {
-            return Err(Failure::unexpected("the paging sent no request"));
-        };
-
-        let tasks = first.tasks().len();
-        let failed = first.failed_tasks().count();
-        let summary = format!(
-            "{} {} · {}{}",
-            first.status_code(),
-            first.status_message(),
+/// The failure of a call whose paging the cost cap stopped.
+fn cost_cap_failure(paging: &Paging, pages: &Pages, cost_cap: f64) -> Failure {
+    let rest = match paging.token() {
+        None => format!(
+            "for the rows left with offset={}",
+            paging.offset_after(pages.rows)
+        ),
+        Some(token) => format!(
+            "for the rows after these with the {} the result carries",
+            token.name()
+        ),
+    };
+    Failure::new(
+        FailureKind::CostCap,
+        format!(
+            "the cost cap of {} USD was reached after {}, which cost {} USD: {} of the {} rows \
+             asked for were fetched",
+            output::cost(cost_cap),
             output::counted(pages.responses.len(), "page"),
-            output::summary_tail(
-                failed,
-                usize::try_from(pages.rows).unwrap_or(usize::MAX),
-                pages.cost,
-                started.elapsed()
-            )
-        );
-        let failure = match first.check() {
-            Err(error) => Some(Failure::from(&error).of_tasks(failed, tasks)),
-            Ok(()) if pages.capped => Some(self.cost_cap_failure(&pages, settings.cost_cap)),
-            Ok(()) => pages.stopped,
-        };
-        let printed = if self.options.raw {
-            let raw = pages.responses.into_iter().map(Response::into_raw);
-            shape.print(shell, Value::Array(raw.collect()))
-        } else if failed > 0 && failed == tasks {
-            Ok(())
-        } else {
-            let results = pages::merged(pages.responses, self.paging.token());
-            shape.print(shell, Value::Array(results))
-        };
-        shell.note(&summary);
-        output::conclude(shell, failure, printed)
-    }
-
-    /// The failure of a call whose paging the cost cap stopped.
-    fn cost_cap_failure(&self, pages: &Pages, cost_cap: f64) -> Failure {
-        let rest = match self.paging.token() {
-            None => format!(
-                "for the rows left with offset={}",
-                self.paging.offset_after(pages.rows)
-            ),
-            Some(token) => format!(
-                "for the rows after these with the {} the result carries",
-                token.name()
-            ),
-        };
-        Failure::new(
-            FailureKind::CostCap,
-            format!(
-                "the cost cap of {} USD was reached after {}, which cost {} USD: {} of the {} \
-                 rows asked for were fetched",
-                output::cost(cost_cap),
-                output::counted(pages.responses.len(), "page"),
-                output::cost(pages.cost.unwrap_or_default()),
-                pages.rows,
-                self.paging.wanted()
-            ),
-        )
-        .with_hint(format!("Ask again with a higher --max-cost, or {rest}."))
-    }
+            output::cost(pages.cost.unwrap_or_default()),
+            pages.rows,
+            paging.wanted()
+        ),
+    )
+    .with_hint(format!("Ask again with a higher --max-cost, or {rest}."))
 }
 
 /// The warning for a path the catalogue does not hold, naming the nearest path it does.
@@ -386,13 +335,6 @@ fn not_in_catalogue(catalogue: &Catalogue, path: &str) -> String {
         Some(nearest) => format!("{warning} (did you mean {nearest}?)"),
         None => warning,
     }
-}
-
-/// Prints the request `--dry-run` would have sent: its method, the path and full URL it
-/// goes to, and its body (`null` for a GET).
-fn dry_run(shell: &mut Shell, shape: &Shape, request: &Request) -> Result<(), Failure> {
-    let printed = request::planned(shell, request)?;
-    shape.print(shell, printed)
 }
 
 /// The tasks of a bulk run: each line of the input over the task the `name=value`
@@ -434,11 +376,7 @@ fn bulk_tasks(
     if repeated > 0 {
         shell.note(&bulk::repeated_note(repeated));
     }
-    Ok(Tasks {
-        inputs: tasks.iter().cloned().map(Value::Object).collect(),
-        tasks,
-        bulk: true,
-    })
+    Ok(Tasks { tasks, bulk: true })
 }
 
 /// Checks that each field of a line of the input is a parameter of the endpoint's body.

@@ -1,6 +1,7 @@
 //! The run ledger: the local record of runs that makes resume possible.
 //!
-//! A run is one invocation of `dfs` that posts tasks to the API. When it reaches its wait
+//! A run is one invocation of `dfs` that posts tasks to the API, or sends many as Live
+//! requests with `--input`. When it reaches its wait
 //! limit, is stopped by the cost cap, or is killed, the tasks it paid for are still on the
 //! API's side. The ledger keeps what is needed to collect them later without posting or
 //! paying again: the run's id, endpoint, inputs, task ids, tag, status, cost and times.
@@ -27,6 +28,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::clock::unix_seconds;
 use crate::failure::Failure;
 use crate::files::{create_private_dir, is_staging, private_options, replace_private};
 
@@ -185,17 +187,27 @@ pub enum TaskStatus {
 }
 
 impl Run {
+    /// The tasks the API failed for good.
+    pub fn failed_tasks(&self) -> impl Iterator<Item = &TaskRecord> {
+        self.tasks
+            .iter()
+            .filter(|task| task.status == TaskStatus::Failed)
+    }
+
     /// The task with this id.
+    #[cfg(test)]
     pub fn task(&self, id: &str) -> Option<&TaskRecord> {
         self.tasks.iter().find(|task| task.id == id)
     }
 
     /// The task with this id, to change it.
+    #[cfg(test)]
     pub fn task_mut(&mut self, id: &str) -> Option<&mut TaskRecord> {
         self.tasks.iter_mut().find(|task| task.id == id)
     }
 
     /// The task that covers this input: the last one posted for it, when there are several.
+    #[cfg(test)]
     pub fn task_for_input(&self, input: usize) -> Option<&TaskRecord> {
         self.tasks
             .iter()
@@ -493,6 +505,7 @@ fn read_started_at(path: &Path) -> Option<u64> {
         .map(|started| started.started_at)
 }
 
+/// Reads the run record at `path`.
 fn read_record(path: &Path) -> Result<Run, RecordError> {
     let text = fs::read_to_string(path).map_err(RecordError::Io)?;
     serde_json::from_str(&text).map_err(RecordError::Invalid)
@@ -507,6 +520,7 @@ fn remove_record(path: &Path) -> Result<bool, Failure> {
     }
 }
 
+/// The failure of an operation on the run record at `path`: `what` the CLI could not do.
 fn record_failure(what: &str, path: &Path, error: &io::Error) -> Failure {
     Failure::unexpected(format!("{what} the run record {}: {error}", path.display()))
 }
@@ -520,12 +534,6 @@ fn modified_at(path: &Path) -> Option<u64> {
 /// Whether a flag is off, so that the record leaves it out. serde passes it by reference.
 fn is_false(flag: &bool) -> bool {
     !*flag
-}
-
-/// Seconds since the Unix epoch. A time before it counts as the epoch.
-fn unix_seconds(time: SystemTime) -> u64 {
-    time.duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs())
 }
 
 /// Whether this can be a run id: short, and safe as a file name and as a task tag.

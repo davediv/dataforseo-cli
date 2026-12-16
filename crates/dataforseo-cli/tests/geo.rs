@@ -6,30 +6,17 @@ mod support;
 use std::path::Path;
 
 use serde_json::{Value, json};
-use support::{Dfs, block_on, ok, requests};
+use support::{Dfs, block_on, envelope, ok, requests};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer};
 
+/// Where Google's locations and languages are listed.
 const LOCATIONS_PATH: &str = "/v3/serp/google/locations";
 const LANGUAGES_PATH: &str = "/v3/serp/google/languages";
 
-/// A response whose one task's result is `entries`.
-fn list(entries: Value) -> Value {
-    json!({
-        "status_code": 20000,
-        "status_message": "Ok.",
-        "tasks": [{
-            "id": "list",
-            "status_code": 20000,
-            "status_message": "Ok.",
-            "cost": 0,
-            "result": entries,
-        }],
-    })
-}
-
+/// A short list of Google's locations.
 fn locations() -> Value {
-    list(json!([
+    envelope(json!([
         {
             "location_code": 2360,
             "location_name": "Indonesia",
@@ -61,8 +48,9 @@ fn locations() -> Value {
     ]))
 }
 
+/// A short list of Google's languages.
 fn languages() -> Value {
-    list(json!([
+    envelope(json!([
         {"language_name": "English", "language_code": "en"},
         {"language_name": "German", "language_code": "de"},
         {"language_name": "Indonesian", "language_code": "id"},
@@ -241,7 +229,7 @@ fn each_engine_has_its_own_list() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/v3/serp/bing/languages"))
-            .respond_with(ok(list(
+            .respond_with(ok(envelope(
                 json!([{"language_name": "English", "language_code": "en"}]),
             )))
             .mount(&server)
@@ -260,7 +248,7 @@ fn a_paid_call_is_never_cached() {
     let server = block_on(async {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
-            .respond_with(ok(list(json!([{"items": [{"rank_absolute": 1}]}]))))
+            .respond_with(ok(envelope(json!([{"items": [{"rank_absolute": 1}]}]))))
             .mount(&server)
             .await;
         server

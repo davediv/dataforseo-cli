@@ -7,7 +7,7 @@ use crate::commands::auth::USER_DATA;
 use crate::credentials;
 use crate::failure::Failure;
 use crate::output;
-use crate::shell::Shell;
+use crate::shell::{self, Shell};
 
 /// Runs `dfs account`.
 ///
@@ -15,7 +15,7 @@ use crate::shell::Shell;
 /// and cost limits the endpoint returns, as they come.
 pub fn execute(shell: &mut Shell) -> Result<(), Failure> {
     let client = credentials::client(shell)?;
-    let response = shell.block_on(client.get(USER_DATA))??.into_checked()?;
+    let response = shell::block_on(client.get(USER_DATA))??.into_checked()?;
     let account = response
         .tasks()
         .first()

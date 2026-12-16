@@ -122,29 +122,27 @@ fn search<'a>(catalogue: &'a Catalogue, phrase: &str, limit: usize) -> Vec<Found
             Some((points, matched, path, found))
         })
         .collect();
-    scored.sort_by(
-        |(points, matched, path, found), (points_b, matched_b, path_b, found_b)| {
-            (
-                Reverse(points),
-                Reverse(matched),
-                found.rank(),
-                path.len(),
-                path,
-            )
-                .cmp(&(
-                    Reverse(points_b),
-                    Reverse(matched_b),
-                    found_b.rank(),
-                    path_b.len(),
-                    path_b,
-                ))
-        },
-    );
+    // The most points first, then the most terms matched, a command before an endpoint,
+    // and the shortest path, then the path itself.
+    scored.sort_by(|a, b| order(a).cmp(&order(b)));
     scored
         .into_iter()
         .take(limit)
         .map(|(_, _, _, found)| found)
         .collect()
+}
+
+/// The key a scored result sorts by: see [`search`].
+fn order<'s>(
+    (points, matched, path, found): &'s (u32, usize, String, Found),
+) -> (Reverse<u32>, Reverse<usize>, u8, usize, &'s str) {
+    (
+        Reverse(*points),
+        Reverse(*matched),
+        found.rank(),
+        path.len(),
+        path,
+    )
 }
 
 /// How well a path and a description match the terms: their points and how many terms
@@ -224,7 +222,7 @@ fn row(found: &Found) -> Value {
         Found::Command(spec) => json!({
             "command": format!("dfs {}", spec.name),
             "path": spec.endpoint,
-            "family": spec.endpoint.split('/').next().unwrap_or_default(),
+            "family": Catalogue::embedded().get(spec.endpoint).map(Endpoint::family),
             "kind": "command",
             "description": spec.about,
         }),

@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use dataforseo_cli::ledger::{RunStatus, TaskStatus};
 use serde_json::{Value, json};
 use support::{
-    Dfs, RESULT_AI, RESULT_FULL, TASK_ID, TASK_POST, WAIT, ok, printed_result, queued, ready,
-    ready_after_two_polls, requests, requests_by, task_server,
+    Dfs, RESULT_AI, RESULT_FULL, TASK_ID, TASK_POST, WAIT, body_of, ok, printed_result, queued,
+    ready, ready_after_two_polls, requests, requests_by, task_server,
 };
 use wiremock::{MockServer, Request, Respond, ResponseTemplate};
 
@@ -19,7 +19,7 @@ use wiremock::{MockServer, Request, Respond, ResponseTemplate};
 fn posted_body(server: &MockServer) -> Value {
     let posts = requests_by(server, "POST");
     assert_eq!(posts.len(), 1, "one task post");
-    serde_json::from_slice(&posts[0].body).expect("the body is JSON")
+    body_of(&posts[0])
 }
 
 // ------------------------------------------------------------- the workflow

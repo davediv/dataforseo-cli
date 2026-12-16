@@ -4,26 +4,11 @@
 mod support;
 
 use serde_json::{Value, json};
-use support::{Dfs, block_on, ok, requests};
+use support::{
+    Dfs, LIVE_PATH, block_on, body_of, envelope, ok, requests, requests_at, requests_by,
+};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer};
-
-const ORGANIC_PATH: &str = "/v3/serp/google/organic/live/advanced";
-
-/// A response whose one task's result is `result`.
-fn answer(result: Value) -> Value {
-    json!({
-        "status_code": 20000,
-        "status_message": "Ok.",
-        "tasks": [{
-            "id": "task",
-            "status_code": 20000,
-            "status_message": "Ok.",
-            "cost": 0,
-            "result": result,
-        }],
-    })
-}
 
 /// A server with Google's locations and languages, and an organic search with no items.
 fn server() -> MockServer {
@@ -55,13 +40,13 @@ fn server() -> MockServer {
         for (list, entries) in [("locations", locations), ("languages", languages)] {
             Mock::given(method("GET"))
                 .and(path(format!("/v3/serp/google/{list}")))
-                .respond_with(ok(answer(entries)))
+                .respond_with(ok(envelope(entries)))
                 .mount(&server)
                 .await;
         }
         Mock::given(method("POST"))
-            .and(path(ORGANIC_PATH))
-            .respond_with(ok(answer(json!([{"keyword": "x", "items": []}]))))
+            .and(path(LIVE_PATH))
+            .respond_with(ok(envelope(json!([{"keyword": "x", "items": []}]))))
             .mount(&server)
             .await;
         server
@@ -70,12 +55,9 @@ fn server() -> MockServer {
 
 /// The body of the one organic search the server received.
 fn searched(server: &MockServer) -> Value {
-    let searches: Vec<_> = requests(server)
-        .into_iter()
-        .filter(|request| request.url.path() == ORGANIC_PATH)
-        .collect();
+    let searches = requests_at(server, LIVE_PATH);
     assert_eq!(searches.len(), 1, "one search");
-    serde_json::from_slice(&searches[0].body).unwrap()
+    body_of(&searches[0])
 }
 
 #[test]
@@ -110,10 +92,7 @@ fn names_are_sent_as_the_codes_of_the_reference_lists() {
         "english",
     ]);
     assert_eq!(again.code, 0, "{}", again.stderr);
-    let lookups = requests(&server)
-        .iter()
-        .filter(|request| request.method.as_str() == "GET")
-        .count();
+    let lookups = requests_by(&server, "GET").len();
     assert_eq!(lookups, 2, "each list once");
 }
 
@@ -140,7 +119,7 @@ fn a_dry_run_resolves_names_too() {
     assert!(
         requests(&server)
             .iter()
-            .all(|request| request.url.path() != ORGANIC_PATH)
+            .all(|request| request.url.path() != LIVE_PATH)
     );
 }
 
@@ -173,7 +152,7 @@ fn a_name_several_locations_hold_exits_2_listing_them_with_their_codes() {
     assert!(
         requests(&server)
             .iter()
-            .all(|request| request.url.path() != ORGANIC_PATH)
+            .all(|request| request.url.path() != LIVE_PATH)
     );
 }
 

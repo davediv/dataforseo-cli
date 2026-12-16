@@ -4,72 +4,65 @@
 mod support;
 
 use serde_json::{Value, json};
-use support::{Dfs, block_on, ok, requests};
+use support::{Dfs, block_on, body_of, ok, requests, serp, with_items};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer};
 
+/// Where Maps and News are requested.
 const MAPS_PATH: &str = "/v3/serp/google/maps/live/advanced";
 const NEWS_PATH: &str = "/v3/serp/google/news/live/advanced";
 
-/// A complete response with one task whose one result holds `items`.
-fn answer(items: Value) -> Value {
-    json!({
-        "status_code": 20000,
-        "status_message": "Ok.",
-        "tasks": [{
-            "id": "task",
-            "status_code": 20000,
-            "status_message": "Ok.",
-            "cost": 0.002,
-            "result": [{"keyword": "x", "items": items}],
-        }],
-    })
-}
-
 /// Two places: one with every field, one with no rating, website or phone.
 fn places() -> Value {
-    answer(json!([
-        {
-            "type": "maps_search",
-            "rank_group": 1,
-            "rank_absolute": 1,
-            "domain": "bluebottlecoffee.com",
-            "title": "Blue Bottle Coffee",
-            "url": "https://bluebottlecoffee.com/",
-            "rating": {"rating_type": "Max5", "value": 4.5, "votes_count": 1234, "rating_max": null},
-            "address": "1 Ferry Building, San Francisco, CA 94111",
-            "phone": "+1 510-653-3394",
-            "category": "Coffee shop",
-            "place_id": "ChIJ-blue",
-        },
-        {
-            "type": "maps_search",
-            "rank_group": 2,
-            "rank_absolute": 2,
-            "title": "Corner Cart",
-            "rating": null,
-            "address": "Market St, San Francisco, CA",
-            "category": "Coffee stand",
-        },
-    ]))
+    with_items(
+        0.002,
+        json!([
+            {
+                "type": "maps_search",
+                "rank_group": 1,
+                "rank_absolute": 1,
+                "domain": "bluebottlecoffee.com",
+                "title": "Blue Bottle Coffee",
+                "url": "https://bluebottlecoffee.com/",
+                "rating": {"rating_type": "Max5", "value": 4.5, "votes_count": 1234, "rating_max": null},
+                "address": "1 Ferry Building, San Francisco, CA 94111",
+                "phone": "+1 510-653-3394",
+                "category": "Coffee shop",
+                "place_id": "ChIJ-blue",
+            },
+            {
+                "type": "maps_search",
+                "rank_group": 2,
+                "rank_absolute": 2,
+                "title": "Corner Cart",
+                "rating": null,
+                "address": "Market St, San Francisco, CA",
+                "category": "Coffee stand",
+            },
+        ]),
+    )
 }
 
 /// One article.
 fn articles() -> Value {
-    answer(json!([{
-        "type": "news_search",
-        "rank_group": 1,
-        "rank_absolute": 1,
-        "domain": "www.theverge.com",
-        "title": "Rust ships a new edition",
-        "url": "https://www.theverge.com/rust",
-        "source": "The Verge",
-        "snippet": "The language gets faster builds.",
-        "time_published": "2 hours ago",
-        "timestamp": "2026-12-15 10:00:00 +00:00",
-    }]))
+    with_items(
+        0.002,
+        json!([{
+            "type": "news_search",
+            "rank_group": 1,
+            "rank_absolute": 1,
+            "domain": "www.theverge.com",
+            "title": "Rust ships a new edition",
+            "url": "https://www.theverge.com/rust",
+            "source": "The Verge",
+            "snippet": "The language gets faster builds.",
+            "time_published": "2 hours ago",
+            "timestamp": "2026-12-15 10:00:00 +00:00",
+        }]),
+    )
 }
 
+/// A server answering Maps with [`places`] and News with [`articles`].
 fn api() -> MockServer {
     block_on(async {
         let server = MockServer::start().await;
@@ -89,17 +82,7 @@ fn api() -> MockServer {
 
 /// `dfs serp <command> x --location 2840 --language en` and `extra`.
 fn search(dfs: &Dfs, command: &str, extra: &[&str]) -> support::Ran {
-    let mut arguments = vec![
-        "serp",
-        command,
-        "x",
-        "--location",
-        "2840",
-        "--language",
-        "en",
-    ];
-    arguments.extend_from_slice(extra);
-    dfs.run(&arguments)
+    serp(dfs, &[command, "x"], extra)
 }
 
 /// The rows of [`places`] as `dfs serp maps` prints them in JSON.
@@ -278,7 +261,7 @@ fn the_geo_rule_holds_for_both() {
         dfs.run_ok(&["config", "set", "default-language", "en"]);
         let defaulted = dfs.run(&["serp", command, "x"]);
         assert_eq!(defaulted.code, 0, "{}", defaulted.stderr);
-        let body: Value = serde_json::from_slice(&requests(&server)[0].body).unwrap();
+        let body = body_of(&requests(&server)[0]);
         assert_eq!(body[0]["location_code"], 2840);
         assert_eq!(body[0]["language_code"], "en");
     }

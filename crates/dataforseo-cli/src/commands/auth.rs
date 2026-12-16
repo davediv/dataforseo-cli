@@ -9,7 +9,7 @@ use crate::env::{LOGIN_VAR, PASSWORD_VAR};
 use crate::exit::FailureKind;
 use crate::failure::Failure;
 use crate::output;
-use crate::shell::Shell;
+use crate::shell::{self, Shell};
 
 /// The free endpoint that describes the signed-in account. Signing in checks the
 /// credentials against it.
@@ -56,6 +56,7 @@ pub fn execute(command: AuthCommand, shell: &mut Shell) -> Result<(), Failure> {
     }
 }
 
+/// `dfs auth login`: checks the credentials with the API, then saves them to the profile.
 fn login(args: LoginArgs, shell: &mut Shell) -> Result<(), Failure> {
     if args.password.is_some() {
         return Err(Failure::usage(
@@ -112,9 +113,7 @@ fn login(args: LoginArgs, shell: &mut Shell) -> Result<(), Failure> {
 /// Asks the free account endpoint whether DataForSEO accepts these credentials.
 fn verify(shell: &Shell, login: &str, password: &str) -> Result<(), Failure> {
     let client = shell.client(login, password).build()?;
-    let checked = shell
-        .block_on(client.get(USER_DATA))?
-        .and_then(|response| response.check());
+    let checked = shell::block_on(client.get(USER_DATA))?.and_then(|response| response.check());
     checked.map_err(|error| {
         let failure = Failure::from(&error);
         match failure.kind() {
@@ -128,6 +127,7 @@ fn verify(shell: &Shell, login: &str, password: &str) -> Result<(), Failure> {
     })
 }
 
+/// `dfs auth status`: the login in force, and where it comes from.
 fn status(shell: &mut Shell) -> Result<(), Failure> {
     let credentials = credentials::resolve(shell)?;
     let (profile, source) = match credentials.source() {
@@ -138,6 +138,7 @@ fn status(shell: &mut Shell) -> Result<(), Failure> {
     output::record(shell, record)
 }
 
+/// `dfs auth logout`: removes the profile's credentials from the config file.
 fn logout(shell: &mut Shell) -> Result<(), Failure> {
     let (file, mut config, name) = ConfigFile::open(shell)?;
     let removed = match config.profiles.get_mut(&name) {

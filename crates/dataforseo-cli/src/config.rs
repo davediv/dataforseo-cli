@@ -113,16 +113,22 @@ impl fmt::Display for Location {
     }
 }
 
+/// The profile the command line or the environment names: `--profile`, else
+/// `DATAFORSEO_PROFILE`. `None` leaves the choice to the config file.
+pub fn named_profile(shell: &Shell) -> Option<&str> {
+    shell
+        .options()
+        .profile
+        .as_deref()
+        .filter(|name| !name.is_empty())
+        .or_else(|| shell.env().var(PROFILE_VAR))
+}
+
 impl Config {
     /// The profile commands use: the one `--profile` names, else the one
     /// `DATAFORSEO_PROFILE` names, else the configured default, else `default`.
     fn selected_profile(&self, shell: &Shell) -> String {
-        shell
-            .options()
-            .profile
-            .as_deref()
-            .filter(|name| !name.is_empty())
-            .or_else(|| shell.env().var(PROFILE_VAR))
+        named_profile(shell)
             .or(self.default_profile.as_deref())
             .unwrap_or(DEFAULT_PROFILE)
             .to_owned()
@@ -201,7 +207,8 @@ impl ConfigFile {
             Err(error) => return Err(self.failure("cannot read", &error)),
         };
         if let Some(warning) = self.permission_warning() {
-            shell.warn(&warning);
+            // Several steps of one command may read the file.
+            shell.warn_once(&warning);
         }
         toml::from_str(&text).map_err(|error| {
             let reason = error.message().to_owned();

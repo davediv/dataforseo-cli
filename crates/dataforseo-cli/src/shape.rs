@@ -77,15 +77,7 @@ impl Shape {
     /// fields, then the outputs of the filter. Unlike [`Shape::apply`], the row is never
     /// split into the items it may hold.
     pub fn apply_row(&self, row: Value) -> Result<Vec<Value>, Failure> {
-        let row = if self.fields.is_empty() {
-            row
-        } else {
-            select_row(&row, &self.fields)
-        };
-        match &self.jq {
-            Some(jq) => jq.run(row),
-            None => Ok(vec![row]),
-        }
+        self.filter(self.keep(row))
     }
 
     /// Whether `--jq` gave a filter.
@@ -115,22 +107,12 @@ impl Shape {
     /// print rows: the selected fields, in the order given, or else the [`output::rows`]
     /// of what the filter gives, or of the value itself.
     pub fn print(&self, shell: &mut Shell, value: Value) -> Result<(), Failure> {
-        let Some(format) = RowFormat::of(shell.options().format) else {
-            for value in self.apply(value)? {
-                output::json(shell, &value)?;
-            }
-            return Ok(());
-        };
-        if self.jq.is_none() && !self.fields.is_empty() {
-            let rows = select(value, &self.fields);
-            return output::print_rows(shell, format, rows, Some(&self.fields));
+        let format = RowFormat::of(shell.options().format);
+        if let (Some(format), Some(fields)) = (format, self.columns()) {
+            let rows = select(value, fields);
+            return output::print_rows(shell, format, rows, Some(fields));
         }
-        let rows = self
-            .apply(value)?
-            .into_iter()
-            .flat_map(output::rows)
-            .collect();
-        output::print_rows(shell, format, rows, None)
+        output::values(shell, format, self.apply(value)?)
     }
 }
 
@@ -143,22 +125,23 @@ fn select(value: Value, fields: &[String]) -> Vec<Value> {
         .collect()
 }
 
-/// One row with only `fields` kept, each under its dotted path, in the order given.
-fn select_row(row: &Value, fields: &[String]) -> Value {
+/// One row with only `fields` kept, each under its dotted path, in the order given, null
+/// where the row has none.
+pub fn select_row(row: &Value, fields: &[impl AsRef<str>]) -> Value {
     let kept: Map<String, Value> = fields
         .iter()
         .map(|field| {
-            (
-                field.clone(),
-                lookup(row, field).cloned().unwrap_or_default(),
-            )
+            let field = field.as_ref();
+            let value = lookup(row, field).cloned().unwrap_or_default();
+            (field.to_owned(), value)
         })
         .collect();
     Value::Object(kept)
 }
 
-/// The value at a dotted path: object keys, and array indices as numbers.
-fn lookup<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
+/// The value at a dotted path, such as `rank_changes.previous_rank_absolute`: object keys,
+/// and array indices as numbers.
+pub fn lookup<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
     path.split('.')
         .try_fold(value, |value, segment| match value {
             Value::Object(fields) => fields.get(segment),

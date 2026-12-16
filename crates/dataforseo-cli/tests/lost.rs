@@ -10,7 +10,10 @@ use std::time::Duration;
 
 use dataforseo_cli::ledger::RunStatus;
 use serde_json::{Value, json};
-use support::{Dfs, TASK_POST, TASK_POST_PATH, block_on, ok, requests};
+use support::{
+    Dfs, LIVE, ReadyResult, TASK_POST, TASK_POST_PATH, block_on, body_of, keywords, ok, requests,
+    requests_at,
+};
 use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
@@ -20,20 +23,6 @@ const TIMEOUT: Duration = Duration::from_millis(300);
 /// How long the mock holds back a reply it means to lose: well past [`TIMEOUT`].
 const HELD_BACK: Duration = Duration::from_secs(2);
 
-/// The Live endpoint these tests call.
-const LIVE: &str = "serp/google/organic/live/advanced";
-
-/// The input lines of `count` keywords, `kw0` on.
-fn keywords(count: usize) -> String {
-    (0..count)
-        .map(|n| format!("{{\"keyword\":\"kw{n}\"}}\n"))
-        .collect()
-}
-
-fn body_of(request: &Request) -> Value {
-    serde_json::from_slice(&request.body).expect("the body is JSON")
-}
-
 /// What the mock API has done: the tasks it made, by id, and how many posts it received.
 #[derive(Default)]
 struct Api {
@@ -41,9 +30,11 @@ struct Api {
     made: Mutex<Vec<(String, Value)>>,
     /// The posts it received.
     posts: AtomicUsize,
-    /// How many tasks of the first post it makes before losing the reply; `None` answers
-    /// the first post as any other.
-    lose_first_after: Option<usize>,
+    /// How many tasks of the post [`Api::lost_post`] names it makes before losing the
+    /// reply; `None` answers every post.
+    lose_after: Option<usize>,
+    /// Which post, counting from 0, loses its reply.
+    lost_post: usize,
 }
 
 impl Api {
@@ -60,16 +51,16 @@ impl Api {
     }
 }
 
-/// Answers a task post: the first, when the API is set to lose it, makes some tasks and
-/// holds the reply back; any other makes every task and answers at once.
+/// Answers a task post: the one the API is set to lose makes some tasks and holds the reply
+/// back; any other makes every task and answers at once.
 struct Posts(Arc<Api>);
 
 impl Respond for Posts {
     fn respond(&self, request: &Request) -> ResponseTemplate {
         let body = body_of(request);
         let tasks = body.as_array().expect("a list");
-        let first = self.0.posts.fetch_add(1, Ordering::SeqCst) == 0;
-        if let (true, Some(made)) = (first, self.0.lose_first_after) {
+        let lost = self.0.posts.fetch_add(1, Ordering::SeqCst) == self.0.lost_post;
+        if let (true, Some(made)) = (lost, self.0.lose_after) {
             for task in tasks.iter().take(made) {
                 self.0.make(task);
             }
@@ -117,21 +108,6 @@ impl Respond for TaskList {
     }
 }
 
-/// Answers any task's result with one item.
-struct Ready;
-
-impl Respond for Ready {
-    fn respond(&self, request: &Request) -> ResponseTemplate {
-        let id = request.url.path().rsplit('/').next().unwrap_or_default();
-        ok(json!({
-            "id": id.trim_end_matches(".ai"),
-            "status_code": 20000,
-            "status_message": "Ok.",
-            "items": [{"type": "organic", "rank_absolute": 1}],
-        }))
-    }
-}
-
 /// A server for `api`, whose task list answers `task_list`, or as [`TaskList`] does.
 fn server(api: &Arc<Api>, task_list: Option<ResponseTemplate>) -> MockServer {
     block_on(async {
@@ -152,7 +128,7 @@ fn server(api: &Arc<Api>, task_list: Option<ResponseTemplate>) -> MockServer {
         }
         Mock::given(method("GET"))
             .and(path_regex("^/v3/serp/google/organic/task_get/"))
-            .respond_with(Ready)
+            .respond_with(ReadyResult)
             .mount(&server)
             .await;
         server
@@ -161,21 +137,18 @@ fn server(api: &Arc<Api>, task_list: Option<ResponseTemplate>) -> MockServer {
 
 /// The task posts `server` received: the number of tasks of each.
 fn posts(server: &MockServer) -> Vec<Vec<Value>> {
-    requests(server)
+    requests_at(server, TASK_POST_PATH)
         .iter()
-        .filter(|request| request.url.path() == TASK_POST_PATH)
         .map(|request| body_of(request).as_array().expect("a list").clone())
         .collect()
 }
 
 /// How many times `server` was asked for the task list.
 fn lookups(server: &MockServer) -> usize {
-    requests(server)
-        .iter()
-        .filter(|request| request.url.path() == "/v3/serp/id_list")
-        .count()
+    requests_at(server, "/v3/serp/id_list").len()
 }
 
+/// Posts the tasks of stdin with `--input` and waits for them, logging each request.
 fn bulk(dfs: &Dfs) -> support::Ran {
     dfs.run(&[
         "api",
@@ -191,7 +164,7 @@ fn bulk(dfs: &Dfs) -> support::Ran {
 #[test]
 fn a_post_the_api_carried_out_without_a_reply_is_not_posted_again() {
     let api = Arc::new(Api {
-        lose_first_after: Some(100),
+        lose_after: Some(100),
         ..Api::default()
     });
     let server = server(&api, None);
@@ -222,7 +195,7 @@ fn a_post_the_api_carried_out_without_a_reply_is_not_posted_again() {
 #[test]
 fn only_the_tasks_the_api_did_not_make_are_posted_again() {
     let api = Arc::new(Api {
-        lose_first_after: Some(60),
+        lose_after: Some(60),
         ..Api::default()
     });
     let server = server(&api, None);
@@ -253,7 +226,7 @@ fn only_the_tasks_the_api_did_not_make_are_posted_again() {
 #[test]
 fn a_batch_the_task_list_does_not_hold_is_posted_once_more() {
     let api = Arc::new(Api {
-        lose_first_after: Some(0),
+        lose_after: Some(0),
         ..Api::default()
     });
     let server = server(&api, None);
@@ -273,7 +246,7 @@ fn a_batch_the_task_list_does_not_hold_is_posted_once_more() {
 #[test]
 fn when_the_task_list_cannot_be_read_nothing_is_posted_again() {
     let api = Arc::new(Api {
-        lose_first_after: Some(100),
+        lose_after: Some(100),
         ..Api::default()
     });
     let server = server(&api, Some(ResponseTemplate::new(500)));
@@ -302,9 +275,90 @@ fn when_the_task_list_cannot_be_read_nothing_is_posted_again() {
 }
 
 #[test]
+fn tasks_tagged_by_the_caller_are_not_posted_again_as_the_task_list_cannot_find_them() {
+    let api = Arc::new(Api {
+        lose_after: Some(3),
+        ..Api::default()
+    });
+    let server = server(&api, None);
+    let lines: String = (0..3)
+        .map(|n| format!("{{\"keyword\":\"kw{n}\",\"tag\":\"mine-{n}\"}}\n"))
+        .collect();
+    let dfs = Dfs::signed_in_at(&server).timeout(TIMEOUT).stdin(&lines);
+
+    let ran = bulk(&dfs);
+
+    assert_eq!(ran.code, 8, "{}", ran.stderr);
+    assert_eq!(posts(&server).len(), 1, "nothing is posted again");
+    assert_eq!(
+        lookups(&server),
+        0,
+        "the task list cannot be searched by these tags"
+    );
+    assert_eq!(api.made(), 3, "no task is paid for twice");
+    assert!(
+        ran.last_error()["message"]
+            .as_str()
+            .unwrap()
+            .contains("tags of their own"),
+        "{}",
+        ran.stderr
+    );
+}
+
+#[test]
+fn a_resume_whose_post_got_no_reply_never_posts_that_batch_again() {
+    // 150 inputs: the first batch of 100 reaches the cap, and the resume's post of the
+    // other 50 is carried out but its reply is lost, and the task list cannot be read.
+    let api = Arc::new(Api {
+        lose_after: Some(50),
+        lost_post: 1,
+        ..Api::default()
+    });
+    let server = server(&api, Some(ResponseTemplate::new(500)));
+    let dfs = Dfs::signed_in_at(&server)
+        .timeout(TIMEOUT)
+        .stdin(&keywords(150));
+    let capped = dfs.run(&[
+        "api",
+        TASK_POST,
+        "location_code=2840",
+        "--input",
+        "-",
+        "--wait",
+        "--max-cost",
+        "0.01",
+    ]);
+    assert_eq!(capped.code, 7, "{}", capped.stderr);
+    let id = dfs.runs()[0].id.clone();
+
+    let resumed = dfs.run(&["runs", "resume", &id, "--max-cost", "1"]);
+    assert_eq!(resumed.code, 8, "{}", resumed.stderr);
+    assert_eq!(dfs.runs()[0].status, RunStatus::Posting);
+
+    let again = dfs.run(&["runs", "resume", &id, "--max-cost", "1"]);
+
+    assert_eq!(
+        posts(&server).len(),
+        2,
+        "the lost batch is not posted again"
+    );
+    assert_eq!(api.made(), 150, "no task is paid for twice");
+    assert_eq!(again.code, 5, "{}", again.stderr);
+    assert!(
+        again.last_error()["message"]
+            .as_str()
+            .unwrap()
+            .contains("50 of 150 inputs were never sent"),
+        "{}",
+        again.stderr
+    );
+}
+
+#[test]
 fn a_single_post_with_a_lost_reply_is_looked_up_too() {
     let api = Arc::new(Api {
-        lose_first_after: Some(1),
+        lose_after: Some(1),
         ..Api::default()
     });
     let server = server(&api, None);
@@ -351,6 +405,7 @@ impl Respond for Live {
     }
 }
 
+/// A server whose Live calls lose the replies to the first `lost` calls (see [`Live`]).
 fn live_server(lost: usize) -> MockServer {
     block_on(async {
         let server = MockServer::start().await;

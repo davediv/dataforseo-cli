@@ -99,6 +99,8 @@ where
     }
 }
 
+/// Parses `arguments` and runs the command they name. `--help` and `--version` print their
+/// answer.
 fn execute<I, T>(arguments: I, shell: &mut Shell) -> Result<(), Failure>
 where
     I: IntoIterator<Item = T>,

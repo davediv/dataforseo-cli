@@ -22,12 +22,13 @@ use serde_json::{Map, Value};
 use crate::failure::Failure;
 use crate::lost;
 use crate::output;
+use crate::workflow;
 
 /// The most rows one request gives: the API's largest `limit`.
 pub const PAGE: u64 = 1000;
 
 /// The highest offset an endpoint with a `search_after_token` reaches by offset.
-pub const SEARCH_AFTER_CEILING: u64 = 20_000;
+const SEARCH_AFTER_CEILING: u64 = 20_000;
 
 /// A continuation token an endpoint answers with, to ask for the rows after a page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +60,9 @@ pub struct Paging {
     start: u64,
     /// The continuation token the endpoint answers with, if any.
     token: Option<Token>,
+    /// Whether the endpoint is a Live one, whose page is sent once more when its reply was
+    /// lost (see [`crate::lost`]).
+    live: bool,
 }
 
 impl Paging {
@@ -85,6 +89,7 @@ impl Paging {
             task: task.clone(),
             wanted,
             token,
+            live: endpoint.kind() == Kind::Live,
         })
     }
 
@@ -171,13 +176,12 @@ pub async fn fetch(
     path: &str,
     paging: &Paging,
     cost_cap: f64,
-    retry_lost: bool,
 ) -> Result<Pages, Error> {
     let mut pages = Pages::default();
     let mut previous: Option<Map<String, Value>> = None;
     let mut token: Option<String> = None;
     while pages.rows < paging.wanted {
-        if previous.is_some() && pages.cost.unwrap_or_default() >= cost_cap {
+        if !workflow::may_send(previous.is_none(), pages.cost.unwrap_or_default(), cost_cap) {
             pages.capped = true;
             break;
         }
@@ -186,11 +190,7 @@ pub async fn fetch(
         };
         let asked = task.get("limit").and_then(Value::as_u64).unwrap_or(PAGE);
         let body = Value::Array(vec![Value::Object(task.clone())]);
-        let answer = if retry_lost {
-            lost::send_live(client, Method::Post, path, Some(&body)).await
-        } else {
-            client.post(path, &body).await
-        };
+        let answer = lost::send(client, Method::Post, path, Some(&body), paging.live).await;
         let response = match answer {
             Ok(response) => response,
             Err(error) if previous.is_none() => return Err(error),

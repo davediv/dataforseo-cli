@@ -24,32 +24,32 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use dataforseo_client::catalogue::{Catalogue, Kind};
-use dataforseo_client::{Client, Method, Response, Task};
+use dataforseo_client::{Client, Method, Response};
 use serde_json::{Map, Value};
 use tokio::task::{JoinError, JoinSet};
 
 use crate::cli::Format;
 use crate::failure::Failure;
 use crate::ledger::{Ledger, NewRun, Run, RunStatus, TaskRecord, TaskStatus};
-use crate::output::{self, RowFormat, counted, items_in, summary_tail};
+use crate::output::{self, RowFormat, VALUE_COLUMN, counted, items_in, summary_tail};
 use crate::polished::{self, Spec};
 use crate::request::{self, Request};
 use crate::shape::Shape;
 use crate::shell::{self, Shell};
-use crate::workflow::{self, Options};
+use crate::workflow::{self, Options, Settings, Work};
 use crate::{credentials, lost};
 
 /// The most tasks one task post carries: the API's limit.
 pub const POST_BATCH: usize = 100;
 
 /// The key under which each row of a bulk run carries the input it belongs to.
-pub const INPUT_KEY: &str = "input";
+const INPUT_KEY: &str = "input";
 
-/// The key under which a row that is not an object is carried beside its input.
-const VALUE_KEY: &str = "value";
+/// The longest a bulk run of Live requests goes without saving its record while answers
+/// come: each save writes the whole record, so it is not made for every answer.
+const SAVE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// The text of the input `--input` names: the file at this path, or stdin for `-`.
 pub fn read(shell: &mut Shell, source: &str) -> Result<String, Failure> {
@@ -63,7 +63,9 @@ pub fn read(shell: &mut Shell, source: &str) -> Result<String, Failure> {
 /// One line of the input: its number, counted from 1, and the task object it holds.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Line {
+    /// Its number in the input, counted from 1.
     pub number: usize,
+    /// The task object it holds.
     pub task: Map<String, Value>,
 }
 
@@ -154,9 +156,11 @@ pub struct Sink<'a> {
     shell: &'a mut Shell,
     shape: &'a Shape,
     mode: Mode,
+    /// Print each task's whole response, as `--raw` does, instead of its results.
+    raw: bool,
     /// The polished command whose compact rows to print, if any: each row is projected to
     /// its compact form, and carries its input as the value the command was given.
-    compact: Option<&'static Spec>,
+    command: Option<&'static Spec>,
     /// The first failure to print. The run goes on, since its tasks are paid for, and the
     /// failure is reported once it is over.
     unprinted: Option<Failure>,
@@ -174,8 +178,9 @@ enum Mode {
 }
 
 impl<'a> Sink<'a> {
-    /// The sink of a run: rows for a bulk run, the whole document otherwise.
-    pub fn of_run(shell: &'a mut Shell, shape: &'a Shape, bulk: bool) -> Self {
+    /// The sink of a run: rows for a bulk run, the whole document otherwise, printed as
+    /// `options` say.
+    pub fn of_run(shell: &'a mut Shell, shape: &'a Shape, bulk: bool, options: &Options) -> Self {
         let mode = if !bulk {
             Mode::Whole(Vec::new())
         } else if matches!(shell.options().format, None | Some(Format::Ndjson)) {
@@ -187,52 +192,53 @@ impl<'a> Sink<'a> {
             shell,
             shape,
             mode,
-            compact: None,
+            raw: options.raw,
+            command: options.compact_command(),
             unprinted: None,
         }
     }
 
-    /// The same sink printing the compact rows of `command`, when there is one.
-    pub fn compact(mut self, command: Option<&'static Spec>) -> Self {
-        self.compact = command;
-        self
-    }
-
-    /// Takes the results of a task: `position` orders them in a single call's document, and
-    /// each row of a bulk run carries `input`.
-    pub fn task(&mut self, position: usize, input: Option<&Value>, results: Vec<Value>) {
-        if let Mode::Whole(outputs) = &mut self.mode {
-            outputs.push((position, results));
+    /// Takes the answer of a task: `position` orders its output in a single call's
+    /// document, and each row of a bulk run carries `input`. With `--raw` the whole
+    /// response is one line of a bulk run, without its input.
+    pub fn response(&mut self, position: usize, input: Option<&Value>, response: Response) {
+        // A failed task has no rows: it is reported on stderr.
+        if output::all_failed(&response) && !self.raw {
             return;
         }
-        let input = input.map(|input| match self.compact {
-            Some(spec) => spec.input_of(input),
+        let output = if self.raw {
+            vec![response.into_raw()]
+        } else {
+            output::results(response)
+        };
+        if let Mode::Whole(outputs) = &mut self.mode {
+            outputs.push((position, output));
+            return;
+        }
+        if self.raw {
+            output.into_iter().for_each(|response| self.push(response));
+            return;
+        }
+        let input = input.map(|input| match self.command {
+            Some(spec) => spec.input_value(input),
             None => input.clone(),
         });
-        let items = output::rows(Value::Array(results));
-        let rows = match self.compact {
+        let items = output::rows(Value::Array(output));
+        let rows = match self.command {
             Some(spec) => spec.compact_task(&items),
             None => items,
         };
         for row in rows {
-            let row = match &input {
+            self.push(match &input {
                 Some(input) => with_input(input, row),
                 None => row,
-            };
-            match self.shape.apply_row(row) {
-                Ok(values) => values.into_iter().for_each(|value| self.emit(value)),
-                Err(failure) => self.fail(failure),
-            }
+            });
         }
     }
 
-    /// Takes a task's whole response, as `--raw` prints it: one line of a bulk run.
-    pub fn raw(&mut self, position: usize, response: Value) {
-        if let Mode::Whole(outputs) = &mut self.mode {
-            outputs.push((position, vec![response]));
-            return;
-        }
-        match self.shape.apply_row(response) {
+    /// Takes one row of a bulk run, as `--fields` and `--jq` shape it.
+    fn push(&mut self, row: Value) {
+        match self.shape.apply_row(row) {
             Ok(values) => values.into_iter().for_each(|value| self.emit(value)),
             Err(failure) => self.fail(failure),
         }
@@ -250,7 +256,7 @@ impl<'a> Sink<'a> {
                 }
             }
             Mode::Gathered(rows) => rows.push(value),
-            // `task` and `raw` keep a single call's output whole, by position.
+            // `response` keeps a single call's output whole, by position.
             Mode::Whole(_) => {}
         }
     }
@@ -273,7 +279,7 @@ impl<'a> Sink<'a> {
                 }
                 outputs.sort_by_key(|(position, _)| *position);
                 let whole = outputs.into_iter().flat_map(|(_, output)| output).collect();
-                match self.compact {
+                match self.command {
                     Some(spec) => {
                         let items = output::rows(Value::Array(whole));
                         polished::print_result(self.shell, self.shape, spec, &items)
@@ -290,7 +296,7 @@ impl<'a> Sink<'a> {
 }
 
 /// A row with the input it belongs to under [`INPUT_KEY`], first. A row that is not an
-/// object goes under [`VALUE_KEY`] beside it.
+/// object goes under [`VALUE_COLUMN`] beside it, where a table shows it.
 fn with_input(input: &Value, row: Value) -> Value {
     let mut fields = Map::new();
     fields.insert(INPUT_KEY.to_owned(), input.clone());
@@ -302,7 +308,7 @@ fn with_input(input: &Value, row: Value) -> Value {
             }
         }
         other => {
-            fields.insert(VALUE_KEY.to_owned(), other);
+            fields.insert(VALUE_COLUMN.to_owned(), other);
         }
     }
     Value::Object(fields)
@@ -318,16 +324,24 @@ pub fn dry_run(
     batch: usize,
 ) -> Result<(), Failure> {
     let mut planned = Vec::new();
-    let mut tasks = tasks.into_iter().map(Value::Object).peekable();
-    while tasks.peek().is_some() {
-        let body = Value::Array(tasks.by_ref().take(batch).collect());
+    for tasks in batches(tasks, batch) {
         let one = Request {
-            body: Some(body),
+            body: Some(Value::Array(tasks.into_iter().map(Value::Object).collect())),
             ..request.clone()
         };
         planned.push(request::planned(shell, &one)?);
     }
     shape.print(shell, Value::Array(planned))
+}
+
+/// `items` in batches of at most `size`, in order.
+pub fn batches<T>(items: Vec<T>, size: usize) -> Vec<Vec<T>> {
+    let mut items = items.into_iter().peekable();
+    let mut batches = Vec::new();
+    while items.peek().is_some() {
+        batches.push(items.by_ref().take(size).collect());
+    }
+    batches
 }
 
 /// What a request spawned onto the runtime gave. A panic inside it goes on unwinding here,
@@ -336,7 +350,8 @@ pub fn finished<T>(joined: Result<T, JoinError>) -> T {
     joined.unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
 }
 
-/// A bulk run on an endpoint that answers at once: each task is one Live request.
+/// Where a bulk run on an endpoint that answers at once sends its tasks, each as one Live
+/// request.
 #[derive(Debug)]
 pub struct Live {
     /// The path each request goes to: the endpoint's. It asks for the complete response,
@@ -344,23 +359,6 @@ pub struct Live {
     pub path: String,
     /// The endpoint as the ledger records it.
     pub endpoint: String,
-    /// Each input as the ledger records it.
-    pub inputs: Vec<Value>,
-    /// The task each input is sent as, in the same order.
-    pub tasks: Vec<Map<String, Value>>,
-    /// Print each request's whole response instead of its results.
-    pub raw: bool,
-    /// How many requests `--concurrency` sends at once.
-    pub concurrency: Option<u32>,
-    /// The cost cap `--max-cost` gives, in USD.
-    pub max_cost: Option<f64>,
-    /// Send a request whose reply was lost once more: a Live call leaves nothing behind on
-    /// the API's side (see [`crate::lost`]).
-    pub retry_lost: bool,
-    /// The polished command the run belongs to. See [`Options::command`].
-    pub command: Option<&'static Spec>,
-    /// Print the command's compact rows. See [`Options::compact`].
-    pub compact: bool,
 }
 
 /// Sends a bulk run's tasks as Live requests, as many at once as the concurrency and the
@@ -373,17 +371,15 @@ pub struct Live {
 /// failure of its own when every task failed (exit 4), a partial failure otherwise (exit 5).
 /// A run the cost cap stops ends in exit 7, and `dfs runs resume` sends the rest
 /// ([`resume`]).
-pub fn live(shell: &mut Shell, shape: &Shape, live: Live, started: Instant) -> Result<(), Failure> {
-    let options = Options {
-        raw: live.raw,
-        full: false,
-        wait_limit: None,
-        concurrency: live.concurrency,
-        max_cost: live.max_cost,
-        command: live.command,
-        compact: live.compact,
-    };
-    let (settings, credentials) = workflow::settings(shell, &options)?;
+pub fn live(
+    shell: &mut Shell,
+    shape: &Shape,
+    live: Live,
+    tasks: Vec<Map<String, Value>>,
+    options: &Options,
+    started: Instant,
+) -> Result<(), Failure> {
+    let (settings, credentials) = workflow::settings(shell, options)?;
     let sandbox = shell.options().sandbox;
     let client = credentials::connect(shell, credentials, sandbox)?;
     let ledger = shell.ledger()?;
@@ -391,30 +387,21 @@ pub fn live(shell: &mut Shell, shape: &Shape, live: Live, started: Instant) -> R
         endpoint: live.endpoint,
         results: String::new(),
         sandbox,
-        inputs: live.inputs,
+        inputs: tasks.iter().cloned().map(Value::Object).collect(),
         tag: None,
         bulk: true,
-        command: live.command.map(|spec| spec.name.to_owned()),
+        command: options.command.map(|spec| spec.name.to_owned()),
     })?;
     shell.note(&format!(
         "run {}: sending {} to {}, {} at a time",
         run.id,
-        counted(live.tasks.len(), "task"),
+        counted(tasks.len(), "task"),
         run.endpoint,
         settings.concurrency
     ));
-    let sender = Sender {
-        client: &client,
-        ledger: &ledger,
-        path: &live.path,
-        raw: live.raw,
-        concurrency: settings.concurrency,
-        cost_cap: settings.cost_cap,
-        retry_lost: live.retry_lost,
-        compact: options.compact_rows(),
-    };
-    let work = live.tasks.into_iter().enumerate().collect();
-    sender.run(shell, shape, run, work, started)
+    let sender = Sender::new(&client, &ledger, &live.path, &run, &settings);
+    let work = tasks.into_iter().enumerate().collect();
+    sender.run(shell, shape, run, work, options, started)
 }
 
 /// Goes on with a bulk run of Live requests that its cost cap stopped: sends the inputs it
@@ -424,22 +411,17 @@ pub fn resume(
     shell: &mut Shell,
     shape: &Shape,
     ledger: &Ledger,
-    run: Run,
+    mut run: Run,
     options: &Options,
     started: Instant,
 ) -> Result<(), Failure> {
     let (settings, credentials) = workflow::settings(shell, options)?;
     let client = credentials::connect(shell, credentials, run.sandbox)?;
-    let mut work = Vec::new();
-    for input in run.unposted_inputs() {
-        let Some(Value::Object(task)) = run.inputs.get(input) else {
-            return Err(Failure::unexpected(format!(
-                "run {} records an input that is not a task object",
-                run.id
-            )));
-        };
-        work.push((input, task.clone()));
-    }
+    let work = workflow::unposted_tasks(&run)?;
+    // Until the sending ends, the run is posting: should it stop on the way, before its
+    // last answers are recorded, a resume does not send its inputs again.
+    run.status = RunStatus::Posting;
+    ledger.save(&mut run)?;
     shell.note(&format!(
         "run {}: sending the {} it never sent to {}, under a cost cap of {} USD; the rows of \
          those sent before are not kept, as a Live call keeps no results",
@@ -448,34 +430,21 @@ pub fn resume(
         run.endpoint,
         output::cost(settings.cost_cap)
     ));
-    let path = run.endpoint.clone();
-    let sender = Sender {
-        client: &client,
-        ledger,
-        path: &path,
-        raw: options.raw,
-        concurrency: settings.concurrency,
-        cost_cap: settings.cost_cap,
-        retry_lost: Catalogue::embedded()
-            .get(&run.endpoint)
-            .is_some_and(|endpoint| endpoint.kind() == Kind::Live),
-        compact: options.compact_rows(),
-    };
-    sender.run(shell, shape, run, work, started)
+    let sender = Sender::new(&client, ledger, &run.endpoint, &run, &settings);
+    sender.run(shell, shape, run, work, options, started)
 }
 
 /// Sends the Live requests of a bulk run.
 struct Sender<'a> {
     client: &'a Client,
     ledger: &'a Ledger,
-    path: &'a str,
-    raw: bool,
+    path: String,
     concurrency: usize,
     /// The run's cost cap, in USD.
     cost_cap: f64,
-    retry_lost: bool,
-    /// The polished command whose compact rows to print, if any.
-    compact: Option<&'static Spec>,
+    /// Whether the run's endpoint is a Live one, whose request is sent once more when its
+    /// reply was lost (see [`crate::lost`]).
+    live: bool,
 }
 
 /// What sending a bulk run's tasks gave.
@@ -491,7 +460,25 @@ struct Sent {
     capped: bool,
 }
 
-impl Sender<'_> {
+impl<'a> Sender<'a> {
+    /// The sender of `run`'s requests to `path`, under `settings`.
+    fn new(
+        client: &'a Client,
+        ledger: &'a Ledger,
+        path: &str,
+        run: &Run,
+        settings: &Settings,
+    ) -> Self {
+        Self {
+            client,
+            ledger,
+            path: path.to_owned(),
+            concurrency: settings.concurrency,
+            cost_cap: settings.cost_cap,
+            live: lost::is_live(&run.endpoint),
+        }
+    }
+
     /// Sends `work`, each task with the input it covers, prints the rows, and concludes the
     /// run.
     fn run(
@@ -499,10 +486,11 @@ impl Sender<'_> {
         shell: &mut Shell,
         shape: &Shape,
         mut run: Run,
-        work: Vec<(usize, Map<String, Value>)>,
+        work: Work,
+        options: &Options,
         started: Instant,
     ) -> Result<(), Failure> {
-        let mut sink = Sink::of_run(shell, shape, true).compact(self.compact);
+        let mut sink = Sink::of_run(shell, shape, true, options);
         let sent = shell::block_on(self.send(&mut run, work, &mut sink))??;
         let printed = sink.finish();
         conclude(
@@ -519,18 +507,15 @@ impl Sender<'_> {
     /// Sends each task as one request, keeping as many in flight as the concurrency and the
     /// cost cap allow ([`Sender::has_room`]), until every task is sent, a request fails as
     /// a whole, or the cap is reached. Each answer is recorded in the run and its rows handed
-    /// to `sink` as it comes.
-    async fn send(
-        &self,
-        run: &mut Run,
-        work: Vec<(usize, Map<String, Value>)>,
-        sink: &mut Sink<'_>,
-    ) -> Result<Sent, Failure> {
+    /// to `sink` as it comes; the ledger is saved at most once every [`SAVE_INTERVAL`], and
+    /// [`conclude`] saves the end.
+    async fn send(&self, run: &mut Run, work: Work, sink: &mut Sink<'_>) -> Result<Sent, Failure> {
         let mut sent = Sent::default();
         let mut waiting = work.into_iter().peekable();
         let mut sending = JoinSet::new();
         // The largest cost one answer reported: what each request in flight may cost.
         let mut largest = None;
+        let mut saved = Instant::now();
         loop {
             while sent.stopped.is_none()
                 && sending.len() < self.concurrency
@@ -541,15 +526,11 @@ impl Sender<'_> {
                     break;
                 };
                 let client = self.client.clone();
-                let path = self.path.to_owned();
-                let retry_lost = self.retry_lost;
+                let path = self.path.clone();
+                let live = self.live;
                 sending.spawn(async move {
                     let body = Value::Array(vec![Value::Object(task)]);
-                    let answer = if retry_lost {
-                        lost::send_live(&client, Method::Post, &path, Some(&body)).await
-                    } else {
-                        client.post(&path, &body).await
-                    };
+                    let answer = lost::send(&client, Method::Post, &path, Some(&body), live).await;
                     (input, answer)
                 });
             }
@@ -572,12 +553,11 @@ impl Sender<'_> {
             }
             largest = Some(cost.unwrap_or_default().max(largest.unwrap_or_default()));
             run.tasks.push(record_of(input, &response));
-            if self.raw {
-                sink.raw(input, response.into_raw());
-            } else {
-                sink.task(input, run.inputs.get(input), output::results(response));
+            sink.response(input, run.inputs.get(input), response);
+            if saved.elapsed() >= SAVE_INTERVAL {
+                self.ledger.save(run)?;
+                saved = Instant::now();
             }
-            self.ledger.save(run)?;
         }
         sent.capped = sent.stopped.is_none() && waiting.peek().is_some();
         Ok(sent)
@@ -586,31 +566,31 @@ impl Sender<'_> {
     /// Whether one more request may go, with `in_flight` requests not answered yet, so that
     /// the run passes its cost cap by at most one request's cost. The run's first request
     /// always goes, alone. After that a request goes while the run's cost, with each request
-    /// in flight counted at the `largest` cost an answer reported, stays below the cap; until
-    /// an answer has reported one, a request goes only when none is in flight.
+    /// in flight counted at the `largest` cost an answer reported (none for an answer that
+    /// reported no cost), stays below the cap; until an answer has come, a request goes only
+    /// when none is in flight.
     fn has_room(&self, run: &Run, in_flight: usize, largest: Option<f64>) -> bool {
-        if run.tasks.is_empty() && in_flight == 0 {
-            return true;
-        }
+        let first = run.tasks.is_empty() && in_flight == 0;
         match largest {
-            None => in_flight == 0 && run.cost < self.cost_cap,
-            Some(largest) => run.cost + largest * (in_flight as f64) < self.cost_cap,
+            None => in_flight == 0 && workflow::may_send(first, run.cost, self.cost_cap),
+            Some(largest) => {
+                let spent = run.cost + largest * (in_flight as f64);
+                workflow::may_send(first, spent, self.cost_cap)
+            }
         }
     }
 }
 
 /// The ledger's record of the one task of a Live request's answer.
 fn record_of(input: usize, response: &Response) -> TaskRecord {
-    let task = response.tasks().first();
-    let mut record = TaskRecord::queued(task.and_then(Task::id).unwrap_or_default(), [input]);
-    record.status = TaskStatus::Collected;
-    if let Some(task) = task {
-        record.status_code = task.status_code();
-        record.cost = task.cost();
-        if let Some(error) = task.error() {
-            record.status = TaskStatus::Failed;
-            record.message = Some(error.message().to_owned());
-        }
+    let Some(task) = response.tasks().first() else {
+        let mut record = TaskRecord::queued("", [input]);
+        record.status = TaskStatus::Collected;
+        return record;
+    };
+    let mut record = workflow::task_record(task.id().unwrap_or_default(), input, task);
+    if record.status != TaskStatus::Failed {
+        record.status = TaskStatus::Collected;
     }
     record
 }
@@ -638,11 +618,6 @@ fn conclude(
         RunStatus::Posting
     };
     ledger.save(&mut run)?;
-    let failed: Vec<&TaskRecord> = run
-        .tasks
-        .iter()
-        .filter(|task| task.status == TaskStatus::Failed)
-        .collect();
     workflow::report_failed_tasks(&shell.reporter(), &run);
     shell.note(&format!(
         "run {} · {} of {} sent{}",
@@ -650,7 +625,7 @@ fn conclude(
         total - unsent,
         counted(total, "task"),
         summary_tail(
-            failed.len(),
+            run.failed_tasks().count(),
             sent.items,
             sent.costed.then_some(run.cost),
             started.elapsed()
@@ -662,11 +637,7 @@ fn conclude(
             (run.status == RunStatus::StoppedAtCostCap)
                 .then(|| workflow::cost_cap_failure(shell, &run, cost_cap))
         })
-        .or_else(|| {
-            failed
-                .first()
-                .map(|first| workflow::failure_of(first).of_tasks(failed.len(), run.tasks.len()))
-        });
+        .or_else(|| workflow::tasks_failure(&run));
     output::conclude(shell, failure, printed)
 }
 

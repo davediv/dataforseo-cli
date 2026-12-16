@@ -4,63 +4,55 @@
 mod support;
 
 use serde_json::{Value, json};
-use support::{Dfs, block_on, ok, requests};
+use support::{Dfs, block_on, body_of, ok, requests, serp, tasks, with_items};
 use wiremock::matchers::{method, path};
-use wiremock::{Mock, MockServer};
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
+/// Where AI Mode and autocomplete are requested.
 const AI_MODE_PATH: &str = "/v3/serp/google/ai_mode/live/advanced";
 const AUTOCOMPLETE_PATH: &str = "/v3/serp/google/autocomplete/live/advanced";
 
-/// A complete response with one task whose one result holds `items`.
-fn answer(items: Value) -> Value {
-    json!({
-        "status_code": 20000,
-        "status_message": "Ok.",
-        "tasks": [{
-            "id": "task",
-            "status_code": 20000,
-            "status_message": "Ok.",
-            "cost": 0.004,
-            "result": [{"keyword": "what is rust", "items_count": 1, "items": items}],
-        }],
-    })
-}
-
 /// An AI Mode answer citing two sources.
 fn ai_mode() -> Value {
-    answer(json!([{
-        "type": "ai_overview",
-        "rank_group": 1,
-        "rank_absolute": 1,
-        "markdown": "Rust is a systems programming language.\n\nIt is fast and memory-safe.",
-        "items": [{"type": "ai_overview_element", "text": "Rust is a systems language."}],
-        "references": [
-            {
-                "type": "ai_overview_reference",
-                "source": "Wikipedia",
-                "domain": "en.wikipedia.org",
-                "url": "https://en.wikipedia.org/wiki/Rust",
-                "title": "Rust (programming language)",
-                "text": "Rust is a general-purpose language.",
-            },
-            {
-                "type": "ai_overview_reference",
-                "source": "rust-lang.org",
-                "domain": "www.rust-lang.org",
-                "url": "https://www.rust-lang.org/",
-                "title": "Rust Programming Language",
-            },
-        ],
-    }]))
+    with_items(
+        0.004,
+        json!([{
+            "type": "ai_overview",
+            "rank_group": 1,
+            "rank_absolute": 1,
+            "markdown": "Rust is a systems programming language.\n\nIt is fast and memory-safe.",
+            "items": [{"type": "ai_overview_element", "text": "Rust is a systems language."}],
+            "references": [
+                {
+                    "type": "ai_overview_reference",
+                    "source": "Wikipedia",
+                    "domain": "en.wikipedia.org",
+                    "url": "https://en.wikipedia.org/wiki/Rust",
+                    "title": "Rust (programming language)",
+                    "text": "Rust is a general-purpose language.",
+                },
+                {
+                    "type": "ai_overview_reference",
+                    "source": "rust-lang.org",
+                    "domain": "www.rust-lang.org",
+                    "url": "https://www.rust-lang.org/",
+                    "title": "Rust Programming Language",
+                },
+            ],
+        }]),
+    )
 }
 
 /// Three suggestions.
 fn suggestions() -> Value {
-    answer(json!([
-        {"type": "autocomplete", "rank_group": 1, "rank_absolute": 1, "relevance": 601, "suggestion": "rust"},
-        {"type": "autocomplete", "rank_group": 2, "rank_absolute": 2, "relevance": 600, "suggestion": "rust game"},
-        {"type": "autocomplete", "rank_group": 3, "rank_absolute": 3, "relevance": 550, "suggestion": "rust language"},
-    ]))
+    with_items(
+        0.004,
+        json!([
+            {"type": "autocomplete", "rank_group": 1, "rank_absolute": 1, "relevance": 601, "suggestion": "rust"},
+            {"type": "autocomplete", "rank_group": 2, "rank_absolute": 2, "relevance": 600, "suggestion": "rust game"},
+            {"type": "autocomplete", "rank_group": 3, "rank_absolute": 3, "relevance": 550, "suggestion": "rust language"},
+        ]),
+    )
 }
 
 /// A server answering AI Mode with `ai`, and autocomplete with [`suggestions`].
@@ -81,23 +73,14 @@ fn api_with(ai: Value) -> MockServer {
     })
 }
 
+/// A server answering AI Mode with [`ai_mode`], and autocomplete with [`suggestions`].
 fn api() -> MockServer {
     api_with(ai_mode())
 }
 
 /// `dfs serp <command> x --location 2840 --language en` and `extra`.
 fn search(dfs: &Dfs, command: &str, extra: &[&str]) -> support::Ran {
-    let mut arguments = vec![
-        "serp",
-        command,
-        "x",
-        "--location",
-        "2840",
-        "--language",
-        "en",
-    ];
-    arguments.extend_from_slice(extra);
-    dfs.run(&arguments)
+    serp(dfs, &[command, "x"], extra)
 }
 
 /// [`ai_mode`] as `dfs serp ai-mode` prints it in JSON.
@@ -176,7 +159,7 @@ fn a_terminal_gets_the_answer_text_and_tables() {
 #[test]
 fn a_response_with_no_answer_is_zero_rows_and_exit_0() {
     for items in [json!([]), Value::Null] {
-        let server = api_with(answer(items));
+        let server = api_with(with_items(0.004, items));
 
         let piped = search(&Dfs::signed_in_at(&server), "ai-mode", &[]);
         assert_eq!(piped.code, 0, "{}", piped.stderr);
@@ -309,4 +292,52 @@ fn the_geo_rule_holds_for_both() {
         assert_eq!(missing.code, 2, "{}", missing.stderr);
         assert!(requests(&server).is_empty());
     }
+}
+
+/// Answers AI Mode with [`ai_mode`], and rejects a query that starts with `bad`.
+struct RejectsBad;
+
+impl Respond for RejectsBad {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let keyword = body_of(request)[0]["keyword"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        if keyword.starts_with("bad") {
+            ok(tasks(&[(
+                40501,
+                "Invalid Field: 'keyword'.",
+                0.0,
+                Value::Null,
+            )]))
+        } else {
+            ok(ai_mode())
+        }
+    }
+}
+
+#[test]
+fn a_bulk_run_prints_no_answer_for_an_input_that_failed() {
+    let server = block_on(async {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(AI_MODE_PATH))
+            .respond_with(RejectsBad)
+            .mount(&server)
+            .await;
+        server
+    });
+    let dfs = Dfs::signed_in_at(&server).stdin("good\nbad one\n");
+
+    let ran = serp(&dfs, &["ai-mode", "--input", "-", "--live"], &[]);
+
+    assert_eq!(ran.code, 5, "{}", ran.stderr);
+    let lines: Vec<Value> = ran
+        .stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 1, "{}", ran.stdout);
+    assert_eq!(lines[0]["input"], "good");
+    assert!(ran.stderr.contains("40501"), "{}", ran.stderr);
 }

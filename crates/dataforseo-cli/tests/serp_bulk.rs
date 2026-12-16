@@ -4,16 +4,16 @@
 mod support;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use dataforseo_cli::ledger::RunStatus;
 use serde_json::{Value, json};
-use support::{Dfs, LIVE_PATH, TASK_POST_PATH, block_on, ok, requests};
+use support::{
+    Dfs, LIVE_PATH, Posts, TASK_POST_PATH, block_on, body_of, ndjson, ok, requests_at, requests_by,
+    serp,
+};
 use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
-
-/// The flags every search here is run with.
-const GEO: [&str; 4] = ["--location", "2840", "--language", "en"];
 
 /// The keys of a bulk run's compact row, in order.
 const BULK_KEYS: [&str; 7] = [
@@ -26,12 +26,9 @@ const BULK_KEYS: [&str; 7] = [
     "description",
 ];
 
-/// `dfs serp organic` with [`GEO`] and `extra`.
+/// `dfs serp organic` with `extra`, in the United States in English.
 fn organic(dfs: &Dfs, extra: &[&str]) -> support::Ran {
-    let mut arguments = vec!["serp", "organic"];
-    arguments.extend_from_slice(&GEO);
-    arguments.extend_from_slice(extra);
-    dfs.run(&arguments)
+    serp(dfs, &["organic"], extra)
 }
 
 /// The lines of an input of these queries.
@@ -42,27 +39,6 @@ fn lines(queries: &[&str]) -> String {
 /// An input of `count` queries, `q0` on.
 fn numbered(count: usize) -> String {
     (0..count).map(|n| format!("q{n}\n")).collect()
-}
-
-/// stdout as NDJSON: one JSON object per line.
-fn ndjson(stdout: &str) -> Vec<Value> {
-    stdout
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap_or_else(|_| panic!("not JSON: {line}")))
-        .collect()
-}
-
-/// The JSON body of a request.
-fn body_of(request: &Request) -> Value {
-    serde_json::from_slice(&request.body).expect("the body is JSON")
-}
-
-/// The requests the server received at `path`.
-fn at(server: &MockServer, path: &str) -> Vec<Request> {
-    requests(server)
-        .into_iter()
-        .filter(|request| request.url.path() == path)
-        .collect()
 }
 
 /// The one item the mock API finds for a query.
@@ -98,41 +74,6 @@ impl Respond for Live {
             "cost": 0.002,
             "result": [{"keyword": query, "items": [item(&query)]}],
         })))
-    }
-}
-
-/// Answers each task post with one task per task posted, each id new and ending in its
-/// query, each costing `cost`. A task whose query starts with `bad` is rejected.
-struct Posts {
-    made: AtomicUsize,
-    cost: f64,
-}
-
-impl Respond for Posts {
-    fn respond(&self, request: &Request) -> ResponseTemplate {
-        let tasks: Vec<Value> = body_of(request)
-            .as_array()
-            .expect("a list")
-            .iter()
-            .map(|task| {
-                let n = self.made.fetch_add(1, Ordering::SeqCst);
-                let query = task["keyword"].as_str().unwrap_or_default();
-                let (code, message, cost) = if query.starts_with("bad") {
-                    (40501, "Invalid Field: 'keyword'.", 0.0)
-                } else {
-                    (20100, "Task Created.", self.cost)
-                };
-                json!({
-                    "id": format!("task-{n}-{query}"),
-                    "status_code": code,
-                    "status_message": message,
-                    "cost": cost,
-                    "data": task,
-                    "result": null,
-                })
-            })
-            .collect();
-        ok(json!({"status_code": 20000, "status_message": "Ok.", "tasks": tasks}))
     }
 }
 
@@ -176,10 +117,7 @@ fn server_with(cost: f64, released: Arc<AtomicBool>) -> MockServer {
             .await;
         Mock::given(method("POST"))
             .and(path(TASK_POST_PATH))
-            .respond_with(Posts {
-                made: AtomicUsize::new(0),
-                cost,
-            })
+            .respond_with(Posts::costing(cost))
             .mount(&server)
             .await;
         Mock::given(method("GET"))
@@ -191,6 +129,7 @@ fn server_with(cost: f64, released: Arc<AtomicBool>) -> MockServer {
     })
 }
 
+/// A server whose task posts cost 0.0006 USD a task, and whose results are all ready.
 fn api() -> MockServer {
     server_with(0.0006, Arc::new(AtomicBool::new(true)))
 }
@@ -200,24 +139,24 @@ fn a_single_query_goes_live_and_a_bulk_run_is_queued_100_tasks_to_a_post() {
     let server = api();
     let single = organic(&Dfs::signed_in_at(&server), &["one query"]);
     assert_eq!(single.code, 0, "{}", single.stderr);
-    assert_eq!(at(&server, LIVE_PATH).len(), 1);
-    assert!(at(&server, TASK_POST_PATH).is_empty());
+    assert_eq!(requests_at(&server, LIVE_PATH).len(), 1);
+    assert!(requests_at(&server, TASK_POST_PATH).is_empty());
 
     let server = api();
     let dfs = Dfs::signed_in_at(&server).stdin(&numbered(250));
     let ran = organic(&dfs, &["--input", "-"]);
 
     assert_eq!(ran.code, 0, "{}", ran.stderr);
-    let posts: Vec<usize> = at(&server, TASK_POST_PATH)
+    let posts: Vec<usize> = requests_at(&server, TASK_POST_PATH)
         .iter()
         .map(|post| body_of(post).as_array().map_or(0, Vec::len))
         .collect();
     assert_eq!(posts, [100, 100, 50]);
-    assert!(at(&server, LIVE_PATH).is_empty(), "no Live request");
-    let polls = requests(&server)
-        .into_iter()
-        .filter(|request| request.method.as_str() == "GET")
-        .collect::<Vec<_>>();
+    assert!(
+        requests_at(&server, LIVE_PATH).is_empty(),
+        "no Live request"
+    );
+    let polls = requests_by(&server, "GET");
     assert_eq!(polls.len(), 250);
     assert!(
         polls.iter().all(|poll| !poll.url.path().ends_with(".ai")),
@@ -242,8 +181,8 @@ fn live_sends_a_bulk_run_as_parallel_live_requests() {
     let ran = organic(&dfs, &["--input", "-", "--live"]);
 
     assert_eq!(ran.code, 0, "{}", ran.stderr);
-    assert_eq!(at(&server, LIVE_PATH).len(), 3);
-    assert!(at(&server, TASK_POST_PATH).is_empty());
+    assert_eq!(requests_at(&server, LIVE_PATH).len(), 3);
+    assert!(requests_at(&server, TASK_POST_PATH).is_empty());
     let mut inputs: Vec<String> = ndjson(&ran.stdout)
         .iter()
         .map(|row| row["input"].as_str().unwrap().to_owned())
@@ -260,8 +199,8 @@ fn queue_posts_a_single_query_waits_and_prints_its_compact_rows() {
     let ran = organic(&Dfs::signed_in_at(&server), &["one", "--queue"]);
 
     assert_eq!(ran.code, 0, "{}", ran.stderr);
-    assert!(at(&server, LIVE_PATH).is_empty());
-    assert_eq!(at(&server, TASK_POST_PATH).len(), 1);
+    assert!(requests_at(&server, LIVE_PATH).is_empty());
+    assert_eq!(requests_at(&server, TASK_POST_PATH).len(), 1);
     assert_eq!(
         ran.json(),
         json!([{
@@ -283,7 +222,7 @@ fn queued_tasks_have_normal_priority_unless_high_is_asked() {
         arguments.extend_from_slice(extra);
         let ran = organic(&Dfs::signed_in_at(&server), &arguments);
         assert_eq!(ran.code, 0, "{}", ran.stderr);
-        let posts = at(&server, TASK_POST_PATH);
+        let posts = requests_at(&server, TASK_POST_PATH);
         assert_eq!(posts.len(), 1, "{extra:?} queues the task");
         body_of(&posts[0])[0].clone()
     };
@@ -367,7 +306,7 @@ fn the_cost_cap_stops_a_bulk_run_with_exit_7() {
 
     assert_eq!(ran.code, 7, "{}", ran.stderr);
     assert_eq!(
-        at(&server, TASK_POST_PATH).len(),
+        requests_at(&server, TASK_POST_PATH).len(),
         2,
         "200 tasks at 0.06 a post"
     );

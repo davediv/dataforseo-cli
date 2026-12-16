@@ -38,7 +38,8 @@ pub enum Command {
     /// limit, concurrency and default profile
     #[command(subcommand)]
     Config(ConfigCommand),
-    /// Show one endpoint's method, family, kind and parameters, offline
+    /// Show one endpoint's method, family, kind and parameters, or one command's flags,
+    /// compact fields and examples, offline
     Describe(DescribeArgs),
     /// Find a language code by name, in a search engine's cached list of languages
     #[command(after_help = "Examples:\n  dfs languages english\n  dfs languages de --engine bing")]
@@ -48,13 +49,14 @@ pub enum Command {
         after_help = "Examples:\n  dfs locations jakarta\n  dfs locations \"united states\" --refresh"
     )]
     Locations(LookupArgs),
-    /// List, show, resume and prune runs of queued tasks: resume collects a run's results
-    /// again without posting or paying
+    /// List, show, resume and prune the runs the ledger keeps: resume collects a run's
+    /// results again, and pays only for the inputs a cost cap left unsent
     #[command(subcommand)]
     Runs(RunsCommand),
     /// Find endpoints and commands by what they do, offline
     Search(SearchArgs),
-    /// Search engine results: organic results for a query, as compact rows
+    /// Search engine results as compact rows: organic results, Maps places, News articles,
+    /// the AI Mode answer and autocomplete suggestions
     #[command(subcommand)]
     Serp(SerpCommand),
 }

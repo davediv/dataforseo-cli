@@ -33,23 +33,24 @@
 use std::collections::HashSet;
 use std::time::{Duration, Instant as StdInstant, SystemTime};
 
+use clap::Args;
 use dataforseo_client::catalogue::{Catalogue, Endpoint, Kind, placeholder};
 use dataforseo_client::{Client, Error, Response, Task, trimmed_path};
 use serde_json::{Map, Value};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until, timeout_at};
 
-use crate::bulk::{POST_BATCH, Sink, finished};
+use crate::bulk::{POST_BATCH, Sink, batches, finished};
 use crate::config::{
     Config, ConfigFile, DEFAULT_CONCURRENCY, DEFAULT_COST_CAP, DEFAULT_WAIT_LIMIT, MAX_CONCURRENCY,
+    named_profile, parse_max_cost,
 };
 use crate::credentials::{self, Credentials};
-use crate::env::PROFILE_VAR;
 use crate::exit::FailureKind;
 use crate::failure::Failure;
 use crate::ledger::{Ledger, NewRun, Run, RunStatus, TaskRecord, TaskStatus};
 use crate::lost;
-use crate::output::{self, counted, items_in, results, summary_tail};
+use crate::output::{self, counted, items_in, summary_tail};
 use crate::polished::Spec;
 use crate::shape::Shape;
 use crate::shell::{self, Reporter, Shell};
@@ -170,51 +171,76 @@ fn variant_of(results: &Endpoint) -> String {
 pub struct Options {
     /// Print each task's whole response instead of its results.
     pub raw: bool,
-    /// Collect the complete result instead of the trimmed one.
+    /// `--full`: the complete result, not the trimmed one, and for a polished command not
+    /// its compact rows.
     pub full: bool,
     /// The wait limit `--wait-limit` gives, in seconds.
     pub wait_limit: Option<u64>,
-    /// How many requests `--concurrency` sends at once.
-    pub concurrency: Option<u32>,
-    /// The cost cap `--max-cost` gives, in USD.
-    pub max_cost: Option<f64>,
+    /// `--concurrency` and `--max-cost`.
+    pub limits: Limits,
     /// The polished command the run belongs to, which the ledger records. None for a
     /// generic call.
     pub command: Option<&'static Spec>,
-    /// Print the command's compact rows rather than the results as they come.
-    pub compact: bool,
+}
+
+/// The flags that bound a run's requests: how many go at once, and the most the run may
+/// cost.
+#[derive(Debug, Clone, Copy, Default, Args)]
+pub struct Limits {
+    /// With --input, how many requests to send at once, from 1 to 30. The concurrency
+    /// setting, 5 unless it is set, applies otherwise
+    #[arg(long, value_name = "N", requires = "input",
+          value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_CONCURRENCY)))]
+    pub concurrency: Option<u32>,
+
+    /// The most the run may cost, in USD. Once the cost the API reported reaches it, no
+    /// further request is sent: the run stops with exit 7, and `dfs runs resume` goes on
+    /// with a higher cap. The first request always goes. The cost-cap setting, 1 unless it
+    /// is set, applies otherwise
+    #[arg(long, value_name = "USD", value_parser = parse_max_cost)]
+    pub max_cost: Option<f64>,
 }
 
 impl Options {
     /// The polished command whose compact rows a run prints: none for a generic call, with
-    /// `--raw`, or when the complete results are asked for.
-    pub fn compact_rows(&self) -> Option<&'static Spec> {
-        self.command.filter(|_| self.compact && !self.raw)
+    /// `--raw`, or with `--full`.
+    pub fn compact_command(&self) -> Option<&'static Spec> {
+        self.command.filter(|_| !self.full && !self.raw)
+    }
+
+    /// Whether to collect the complete result: with `--full`, and always for a polished
+    /// command, whose compact rows are projected from it.
+    fn complete(&self) -> bool {
+        self.full || self.command.is_some()
     }
 }
 
-/// What a run posts: each input as the ledger records it, and the task object it is posted
-/// as, in the same order.
+/// Tasks to send, each with the position of the input it covers.
+pub type Work = Vec<(usize, Map<String, Value>)>;
+
+/// What a run posts.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Tasks {
-    /// What the run was asked to do. See [`Run::inputs`].
-    pub inputs: Vec<Value>,
-    /// The task each input is posted as.
+    /// The task each input is posted as, which the ledger records as the input (see
+    /// [`Run::inputs`]).
     pub tasks: Vec<Map<String, Value>>,
     /// Whether the inputs came from `--input`. See [`Run::bulk`].
     pub bulk: bool,
 }
 
 impl Tasks {
-    /// The tasks of a request body, each its own input: the objects of its list, or the
-    /// body itself when it is one object.
+    /// The tasks of a request body: the objects of its list, or the body itself when it is
+    /// one object.
     pub fn of_body(body: Option<Value>) -> Result<Self, Failure> {
-        let tasks = tasks_of(body)?;
         Ok(Self {
-            inputs: tasks.iter().cloned().map(Value::Object).collect(),
-            tasks,
+            tasks: tasks_of(body)?,
             bulk: false,
         })
+    }
+
+    /// The inputs the ledger records: each task as it is posted, before its tag.
+    pub fn inputs(&self) -> Vec<Value> {
+        self.tasks.iter().cloned().map(Value::Object).collect()
     }
 }
 
@@ -241,11 +267,8 @@ pub fn run(
     options: Options,
     started: StdInstant,
 ) -> Result<(), Failure> {
-    let Tasks {
-        inputs,
-        mut tasks,
-        bulk,
-    } = tasks;
+    let inputs = tasks.inputs();
+    let Tasks { mut tasks, bulk } = tasks;
     let (settings, credentials) = settings(shell, &options)?;
     let sandbox = shell.options().sandbox;
     let client = credentials::connect(shell, credentials, sandbox)?;
@@ -256,7 +279,7 @@ pub fn run(
         .iter()
         .find_map(|task| task.get("tag").and_then(Value::as_str))
         .map(str::to_owned);
-    let mut run = ledger.create(NewRun {
+    let run = ledger.create(NewRun {
         endpoint: plan.post.path().to_owned(),
         results: plan.results.path().to_owned(),
         sandbox,
@@ -278,11 +301,28 @@ pub fn run(
     ));
     let poster = Poster::new(shell, &client, &ledger, plan.post, &run, settings.cost_cap);
     let collector = Collector::new(shell, &client, &ledger, options, settings, started);
-    let mut sink = Sink::of_run(shell, shape, bulk).compact(options.compact_rows());
-    let positions = (0..tasks.len()).collect();
+    let work = tasks.into_iter().enumerate().collect();
+    post_and_collect(shell, shape, run, Some((poster, work)), collector, true)
+}
+
+/// Posts `posting`'s tasks, when there are any, then collects `run`, prints its results as
+/// they come, and concludes it ([`finish`]). With `wait_first`, one poll interval passes
+/// before the first round of asking, as after posting.
+fn post_and_collect(
+    shell: &mut Shell,
+    shape: &Shape,
+    mut run: Run,
+    posting: Option<(Poster<'_>, Work)>,
+    collector: Collector<'_>,
+    wait_first: bool,
+) -> Result<(), Failure> {
+    let (settings, started) = (collector.settings, collector.started);
+    let mut sink = Sink::of_run(shell, shape, run.bulk, &collector.options);
     let collection = shell::block_on(async {
-        poster.post(&mut run, positions, tasks).await?;
-        collector.collect(&mut run, true, &mut sink).await
+        if let Some((poster, work)) = posting {
+            poster.post(&mut run, work).await?;
+        }
+        collector.collect(&mut run, wait_first, &mut sink).await
     })?;
     let printed = sink.finish();
     finish(shell, &run, collection?, printed, settings, started)
@@ -337,29 +377,15 @@ pub fn resume(
     }
     let (settings, credentials) = settings(shell, &options)?;
     let client = credentials::connect(shell, credentials, run.sandbox)?;
-    let unposted = if capped {
-        run.unposted_inputs()
+    let mut unposted = if capped {
+        unposted_tasks(&run)?
     } else {
         Vec::new()
     };
-    let tasks: Vec<Map<String, Value>> = unposted
-        .iter()
-        .filter_map(|&input| match run.inputs.get(input) {
-            Some(Value::Object(task)) => {
-                let mut task = task.clone();
-                tag_task(&mut task, &run.tag);
-                Some(task)
-            }
-            _ => None,
-        })
-        .collect();
-    if tasks.len() != unposted.len() {
-        return Err(Failure::unexpected(format!(
-            "run {} records an input that is not a task object",
-            run.id
-        )));
+    for (_, task) in &mut unposted {
+        tag_task(task, &run.tag);
     }
-    let poster = if tasks.is_empty() {
+    let posting = if unposted.is_empty() {
         None
     } else {
         let post = Catalogue::embedded().get(&run.endpoint).ok_or_else(|| {
@@ -368,28 +394,18 @@ pub fn resume(
         shell.note(&format!(
             "run {}: posting the {} it never sent, under a cost cap of {} USD",
             run.id,
-            counted(tasks.len(), "input"),
+            counted(unposted.len(), "input"),
             output::cost(settings.cost_cap)
         ));
-        Some(Poster::new(
-            shell,
-            &client,
-            ledger,
-            post,
-            &run,
-            settings.cost_cap,
-        ))
+        // Until the posting ends, the run is posting: should it stop on the way, a resume
+        // does not post these inputs again, as some may have been paid for.
+        run.status = RunStatus::Posting;
+        ledger.save(&mut run)?;
+        let poster = Poster::new(shell, &client, ledger, post, &run, settings.cost_cap);
+        Some((poster, unposted))
     };
     let collector = Collector::new(shell, &client, ledger, options, settings, started);
-    let mut sink = Sink::of_run(shell, shape, run.bulk).compact(options.compact_rows());
-    let collection = shell::block_on(async {
-        if let Some(poster) = poster {
-            poster.post(&mut run, unposted, tasks).await?;
-        }
-        collector.collect(&mut run, false, &mut sink).await
-    })?;
-    let printed = sink.finish();
-    finish(shell, &run, collection?, printed, settings, started)
+    post_and_collect(shell, shape, run, posting, collector, false)
 }
 
 /// The settings and the credentials of a run, from one reading of the config file at most.
@@ -398,8 +414,10 @@ pub fn resume(
 pub fn settings(shell: &Shell, options: &Options) -> Result<(Settings, Credentials), Failure> {
     let Options {
         wait_limit,
-        concurrency,
-        max_cost,
+        limits: Limits {
+            concurrency,
+            max_cost,
+        },
         ..
     } = *options;
     let (config, credentials) = match credentials::from_env(shell.env()) {
@@ -431,17 +449,32 @@ pub fn settings(shell: &Shell, options: &Options) -> Result<(Settings, Credentia
     Ok((settings, credentials))
 }
 
+/// The inputs a run never sent, each with the task it is sent as: those its cost cap
+/// stopped it before.
+pub fn unposted_tasks(run: &Run) -> Result<Work, Failure> {
+    run.unposted_inputs()
+        .into_iter()
+        .map(|input| match run.inputs.get(input) {
+            Some(Value::Object(task)) => Ok((input, task.clone())),
+            _ => Err(Failure::unexpected(format!(
+                "run {} records an input that is not a task object",
+                run.id
+            ))),
+        })
+        .collect()
+}
+
+/// Whether a run that has spent `spent` USD may send one more request under `cost_cap`:
+/// its `first` request always goes, and a later one while the cost is below the cap.
+pub fn may_send(first: bool, spent: f64, cost_cap: f64) -> bool {
+    first || spent < cost_cap
+}
+
 /// The command that collects a run again. It names the profile `--profile` or
 /// `DATAFORSEO_PROFILE` chose, because the run's tasks can only be fetched by the account
 /// that posted them, and another shell may not set that variable.
-pub fn resume_command(shell: &Shell, id: &str) -> String {
-    let profile = shell
-        .options()
-        .profile
-        .as_deref()
-        .filter(|profile| !profile.is_empty())
-        .or_else(|| shell.env().var(PROFILE_VAR));
-    match profile {
+fn resume_command(shell: &Shell, id: &str) -> String {
+    match named_profile(shell) {
         Some(profile) => format!("dfs runs resume {id} --profile {profile}"),
         None => format!("dfs runs resume {id}"),
     }
@@ -469,12 +502,9 @@ fn tasks_of(body: Option<Value>) -> Result<Vec<Map<String, Value>>, Failure> {
     Ok(tasks)
 }
 
-/// The hint that names the command that collects a run again, at no cost.
-fn resume_hint(shell: &Shell, id: &str) -> String {
-    format!(
-        "Collect the rest later, at no cost, with `{}`.",
-        resume_command(shell, id)
-    )
+/// The hint that names `command`, which collects a run again, at no cost.
+fn resume_hint(command: &str) -> String {
+    format!("Collect the rest later, at no cost, with `{command}`.")
 }
 
 /// Posts a run's tasks.
@@ -486,13 +516,14 @@ struct Poster<'a> {
     path: &'a str,
     /// The task list of the endpoint's family, which the lost-reply check reads.
     task_list: Option<&'static Endpoint>,
-    /// The hint that names the command that collects the run again.
+    /// The command that collects the run again.
     resume: String,
     /// The run's cost cap, in USD.
     cost_cap: f64,
 }
 
 impl<'a> Poster<'a> {
+    /// The poster of `run`'s tasks to `post`, under `cost_cap`.
     fn new(
         shell: &Shell,
         client: &'a Client,
@@ -507,14 +538,14 @@ impl<'a> Poster<'a> {
             reporter: shell.reporter(),
             path: post.path(),
             task_list: lost::task_list_of(post),
-            resume: resume_hint(shell, &run.id),
+            resume: resume_command(shell, &run.id),
             cost_cap,
         }
     }
 
-    /// Posts `tasks`, which cover the inputs at `positions`, [`POST_BATCH`] to a request,
-    /// and records in the run each task the API accepted, which input it covers, and what it
-    /// cost.
+    /// Posts `work`, each task with the position of the input it covers, [`POST_BATCH`] to a
+    /// request, and records in the run each task the API accepted, which input it covers,
+    /// and what it cost.
     ///
     /// The run's first post always goes; a later one only while the run's cost is below the
     /// cap. When the cap stops the posting, the run is [`RunStatus::StoppedAtCostCap`], and
@@ -525,31 +556,20 @@ impl<'a> Poster<'a> {
     /// the run is deleted; otherwise it is kept with the tasks it has, to be collected by a
     /// resume. When the API accepted no task at all there is nothing to collect: the run is
     /// deleted, and the first task's failure returned.
-    async fn post(
-        &self,
-        run: &mut Run,
-        positions: Vec<usize>,
-        tasks: Vec<Map<String, Value>>,
-    ) -> Result<(), Failure> {
+    async fn post(&self, run: &mut Run, work: Work) -> Result<(), Failure> {
         let mut first_failure = None;
         let mut capped = false;
-        let batches = batches(positions, POST_BATCH)
-            .into_iter()
-            .zip(batches(tasks, POST_BATCH));
-        for (positions, batch) in batches {
-            if !run.tasks.is_empty() && run.cost >= self.cost_cap {
+        for batch in batches(work, POST_BATCH) {
+            if !may_send(run.tasks.is_empty(), run.cost, self.cost_cap) {
                 capped = true;
                 break;
             }
+            let (positions, batch) = batch.into_iter().unzip();
             let failure = self.post_batch(run, positions, batch).await?;
             first_failure = first_failure.or(failure);
             self.ledger.save(run)?;
         }
-        if run
-            .tasks
-            .iter()
-            .all(|task| task.status == TaskStatus::Failed)
-        {
+        if run.failed_tasks().count() == run.tasks.len() {
             report_failed_tasks(&self.reporter, run);
             self.ledger.delete(&run.id)?;
             return Err(match first_failure {
@@ -636,6 +656,18 @@ impl<'a> Poster<'a> {
         let Some(task_list) = self.task_list else {
             return Err(self.unresolved(run, "the endpoint's family has no task list to look in"));
         };
+        // The task list is searched by the run's tag: a task tagged otherwise by the caller
+        // would not be found there, and would be posted, and paid for, again.
+        let run_tag = Some(run.tag.as_str());
+        if batch
+            .iter()
+            .any(|task| task.get("tag").and_then(Value::as_str) != run_tag)
+        {
+            return Err(self.unresolved(
+                run,
+                "its tasks carry tags of their own, by which the task list cannot be searched",
+            ));
+        }
         let listed = match lost::tagged(self.client, task_list.path(), &run.tag, since).await {
             Ok(listed) => listed,
             Err(error) => {
@@ -678,7 +710,7 @@ impl<'a> Poster<'a> {
         if let Err(unrecorded) = self.ledger.save(run) {
             self.reporter.warn(unrecorded.message());
         }
-        failure.with_hint(self.resume.clone())
+        failure.with_hint(resume_hint(&self.resume))
     }
 
     /// The failure of a post whose reply was lost when the lost-reply check cannot tell what
@@ -697,38 +729,36 @@ impl<'a> Poster<'a> {
         )
         .with_hint(format!(
             "See what the run holds with `dfs runs show {id}`, and collect the tasks it posted \
-             with `dfs runs resume {id}`. Any task the API made for it carries tag {tag}.",
+             with `{resume}`. Any task the API made for it carries tag {tag}.",
             id = run.id,
+            resume = self.resume,
             tag = run.tag
         ))
     }
-}
-
-/// `items` in batches of at most `size`, in order.
-fn batches<T>(items: Vec<T>, size: usize) -> Vec<Vec<T>> {
-    let mut items = items.into_iter().peekable();
-    let mut batches = Vec::new();
-    while items.peek().is_some() {
-        batches.push(items.by_ref().take(size).collect());
-    }
-    batches
 }
 
 /// Records in the run the tasks one post created, and what they cost. The post's tasks
 /// cover the inputs at `positions`, one each, in order.
 fn record_posted(run: &mut Run, positions: &[usize], response: &Response) {
     for (&input, task) in positions.iter().zip(response.tasks()) {
-        let Some(id) = task.id() else { continue };
-        let mut record = TaskRecord::queued(id, [input]);
-        record.status_code = task.status_code();
-        record.cost = task.cost();
-        if let Some(error) = task.error() {
-            record.status = TaskStatus::Failed;
-            record.message = Some(error.message().to_owned());
+        if let Some(id) = task.id() {
+            run.tasks.push(task_record(id, input, task));
         }
-        run.tasks.push(record);
     }
     run.cost += response.total_cost().unwrap_or_default();
+}
+
+/// The ledger's record of a task the API answered, with id `id`, covering the input at
+/// `input`: queued, or failed with the API's message.
+pub fn task_record(id: &str, input: usize, task: &Task) -> TaskRecord {
+    let mut record = TaskRecord::queued(id, [input]);
+    record.status_code = task.status_code();
+    record.cost = task.cost();
+    if let Some(error) = task.error() {
+        record.status = TaskStatus::Failed;
+        record.message = Some(error.message().to_owned());
+    }
+    record
 }
 
 /// Fetches the results of a run's tasks, waiting for those still queued.
@@ -738,10 +768,13 @@ struct Collector<'a> {
     options: Options,
     /// How long to wait between two rounds of asking.
     poll: Duration,
+    /// The run's settings: how many results to ask for at once, the wait limit and the
+    /// cost cap.
+    settings: Settings,
+    /// When the command started: the wait limit counts from it.
+    started: StdInstant,
     /// When to stop waiting: the wait limit.
     deadline: Instant,
-    /// How many results to ask for at once.
-    concurrency: usize,
 }
 
 /// What collecting a run's tasks gave.
@@ -807,7 +840,8 @@ impl<'a> Collector<'a> {
             options,
             poll: shell.env().poll_interval().unwrap_or(POLL_INTERVAL),
             deadline: Instant::from_std(started + settings.limit),
-            concurrency: settings.concurrency,
+            settings,
+            started,
         }
     }
 
@@ -828,7 +862,7 @@ impl<'a> Collector<'a> {
         sink: &mut Sink<'_>,
     ) -> Result<Collection, Failure> {
         let deadline = self.deadline;
-        let trimmed = !self.options.full
+        let trimmed = !self.options.complete()
             && Catalogue::embedded()
                 .get(&run.results)
                 .is_some_and(Endpoint::has_trimmed_response);
@@ -846,7 +880,7 @@ impl<'a> Collector<'a> {
             let mut waiting = pending(run, &fetched).into_iter();
             let mut asking = JoinSet::new();
             loop {
-                while asking.len() < self.concurrency && Instant::now() < deadline {
+                while asking.len() < self.settings.concurrency && Instant::now() < deadline {
                     let Some(index) = waiting.next() else { break };
                     let client = self.client.clone();
                     let path = result_path(&run.results, &run.tasks[index].id, trimmed);
@@ -865,12 +899,7 @@ impl<'a> Collector<'a> {
                         collection.fetched += 1;
                         fetched[index] = true;
                         changed |= task.status != TaskStatus::Collected;
-                        if self.options.raw {
-                            sink.raw(index, response.into_raw());
-                        } else {
-                            let input = input_of(&run.inputs, task);
-                            sink.task(index, input, results(response));
-                        }
+                        sink.response(index, recorded_input(&run.inputs, task), response);
                         run.tasks[index].status = TaskStatus::Collected;
                     }
                     // Not worth a write of its own: the last save records it.
@@ -906,6 +935,10 @@ impl<'a> Collector<'a> {
         } else if capped {
             // The inputs it never sent wait for a resume under a higher cap.
             RunStatus::StoppedAtCostCap
+        } else if !run.unposted_inputs().is_empty() {
+            // A post failed before these inputs went: the run stays where its posting
+            // stopped, and they are not posted again (see [`unsent_failure`]).
+            RunStatus::Posting
         } else if pending(run, &fetched).is_empty() {
             RunStatus::Complete
         } else if run
@@ -923,7 +956,7 @@ impl<'a> Collector<'a> {
 }
 
 /// The input a task covers, as the run records it: the first, when it covers several.
-fn input_of<'r>(inputs: &'r [Value], task: &TaskRecord) -> Option<&'r Value> {
+fn recorded_input<'r>(inputs: &'r [Value], task: &TaskRecord) -> Option<&'r Value> {
     task.inputs.first().and_then(|&input| inputs.get(input))
 }
 
@@ -980,28 +1013,19 @@ fn finish(
     started: StdInstant,
 ) -> Result<(), Failure> {
     let tasks = run.tasks.len();
-    let failed: Vec<&TaskRecord> = run
-        .tasks
-        .iter()
-        .filter(|task| task.status == TaskStatus::Failed)
-        .collect();
-    let pending = tasks - failed.len() - collection.fetched;
+    let failed = run.failed_tasks().count();
+    let pending = tasks - failed - collection.fetched;
     let summary = format!(
         "run {} · {} of {} collected{}",
         run.id,
         collection.fetched,
         counted(tasks, "task"),
-        summary_tail(
-            failed.len(),
-            collection.items,
-            Some(run.cost),
-            started.elapsed()
-        )
+        summary_tail(failed, collection.items, Some(run.cost), started.elapsed())
     );
 
     report_failed_tasks(&shell.reporter(), run);
     shell.note(&summary);
-    let resume = resume_hint(shell, &run.id);
+    let resume = resume_hint(&resume_command(shell, &run.id));
     let failure = if run.status == RunStatus::Expired {
         // Nothing is left to collect, so no resume is offered.
         collection.stopped
@@ -1027,12 +1051,40 @@ fn finish(
             )
             .with_hint(resume),
         )
+    } else if run.status == RunStatus::Posting {
+        Some(unsent_failure(run))
     } else {
-        failed
-            .first()
-            .map(|first| failure_of(first).of_tasks(failed.len(), tasks))
+        tasks_failure(run)
     };
     output::conclude(shell, failure, printed)
+}
+
+/// The failure of a run a failed post stopped before every input was sent. Those inputs
+/// are not posted again: the post may have made tasks the run never heard of, and posting
+/// them again could pay for them twice.
+fn unsent_failure(run: &Run) -> Failure {
+    Failure::new(
+        FailureKind::PartialFailure,
+        format!(
+            "run {}: {} of {} were never sent, as a post failed before them",
+            run.id,
+            run.unposted_inputs().len(),
+            counted(run.inputs.len(), "input")
+        ),
+    )
+    .with_hint(format!(
+        "See which with `dfs runs show {}`, and send them in a new run if you still need them.",
+        run.id
+    ))
+}
+
+/// The failure a run's failed tasks end it in, when it has any: the first one's, as a
+/// partial failure unless every task failed (see [`Failure::of_tasks`]).
+pub fn tasks_failure(run: &Run) -> Option<Failure> {
+    let failed = run.failed_tasks().count();
+    run.failed_tasks()
+        .next()
+        .map(|first| failure_of(first).of_tasks(failed, run.tasks.len()))
 }
 
 /// The failure of a run its cost cap stopped before every input was sent: it names the run,
@@ -1064,12 +1116,10 @@ pub fn report_failed_tasks(reporter: &Reporter, run: &Run) {
     if run.inputs.len() < 2 {
         return;
     }
-    for task in run
-        .tasks
-        .iter()
-        .filter(|task| task.status == TaskStatus::Failed)
-    {
-        let input = input_of(&run.inputs, task).cloned().unwrap_or_default();
+    for task in run.failed_tasks() {
+        let input = recorded_input(&run.inputs, task)
+            .cloned()
+            .unwrap_or_default();
         let failure = failure_of(task);
         let mut record = Map::new();
         record.insert("task_id".to_owned(), task.id.as_str().into());
@@ -1084,7 +1134,7 @@ pub fn report_failed_tasks(reporter: &Reporter, run: &Run) {
 }
 
 /// The failure a failed task of the ledger stands for.
-pub fn failure_of(task: &TaskRecord) -> Failure {
+fn failure_of(task: &TaskRecord) -> Failure {
     let message = task
         .message
         .clone()

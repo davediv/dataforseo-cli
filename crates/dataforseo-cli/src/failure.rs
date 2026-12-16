@@ -11,7 +11,7 @@ use crate::output::counted;
 /// The DataForSEO status code of a request refused because the account's own cost limit,
 /// set in the DataForSEO dashboard, was reached. It is the limit across runs; the CLI keeps
 /// none of its own.
-pub const ACCOUNT_COST_LIMIT: u32 = 40203;
+const ACCOUNT_COST_LIMIT: u32 = 40203;
 
 /// Why a command failed.
 ///

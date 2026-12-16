@@ -9,11 +9,11 @@
 //! read, or its tasks cannot be told apart, nothing is posted again.
 //!
 //! A Live call leaves no task to find, and its answer is lost with the reply, so it is sent
-//! once more ([`send_live`]).
+//! once more ([`send`]).
 
 use std::time::{Duration, SystemTime};
 
-use dataforseo_client::catalogue::{Catalogue, Endpoint};
+use dataforseo_client::catalogue::{Catalogue, Endpoint, Kind};
 use dataforseo_client::{Client, Error, ErrorKind, Method, Response};
 use serde_json::{Map, Value, json};
 
@@ -33,15 +33,24 @@ pub fn is_lost_reply(error: &Error) -> bool {
     error.kind() == ErrorKind::Network && !error.is_connect_failure()
 }
 
-/// Sends a Live call, and sends it once more when its reply was lost.
-pub async fn send_live(
+/// Whether the endpoint at `path` is a Live one, whose request is sent once more when its
+/// reply was lost ([`send`]). A path the catalogue does not hold is not.
+pub fn is_live(path: &str) -> bool {
+    Catalogue::embedded()
+        .get(path)
+        .is_some_and(|endpoint| endpoint.kind() == Kind::Live)
+}
+
+/// Sends a request; a Live call (`live`) is sent once more when its reply was lost.
+pub async fn send(
     client: &Client,
     method: Method,
     path: &str,
     body: Option<&Value>,
+    live: bool,
 ) -> Result<Response, Error> {
     match client.request(method, path, body).await {
-        Err(error) if is_lost_reply(&error) => client.request(method, path, body).await,
+        Err(error) if live && is_lost_reply(&error) => client.request(method, path, body).await,
         answer => answer,
     }
 }
@@ -49,8 +58,11 @@ pub async fn send_live(
 /// A task the task list holds: its id, what it cost, and the parameters it was posted with.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Listed {
+    /// The task's id.
     pub id: String,
+    /// What it cost, in USD, when the list says.
     pub cost: Option<f64>,
+    /// The parameters it was posted with.
     pub parameters: Map<String, Value>,
 }
 
