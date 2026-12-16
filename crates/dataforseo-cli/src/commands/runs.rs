@@ -21,6 +21,7 @@ use crate::config::parse_max_cost;
 use crate::failure::Failure;
 use crate::ledger::{Ledger, Run};
 use crate::output::{self, RowFormat, counted};
+use crate::polished;
 use crate::shape::{Shape, ShapeArgs};
 use crate::shell::Shell;
 use crate::workflow::{self, Options};
@@ -131,12 +132,17 @@ fn resume(shell: &mut Shell, args: ResumeArgs) -> Result<(), Failure> {
     let shape = Shape::new(&args.shape)?;
     let ledger = shell.ledger()?;
     let run = find(&ledger, &args.id)?;
+    // A polished command's run collects the complete results, as the command did, and
+    // prints its compact rows unless --full asks for those results.
+    let command = run.command.as_deref().and_then(polished::find);
     let options = Options {
         raw: args.raw,
-        full: args.full,
+        full: args.full || command.is_some(),
         wait_limit: args.wait_limit,
         concurrency: None,
         max_cost: args.max_cost,
+        command,
+        compact: !args.full,
     };
     workflow::resume(shell, &shape, &ledger, run, options, started)
 }

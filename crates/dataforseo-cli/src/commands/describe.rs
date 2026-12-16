@@ -67,6 +67,7 @@ fn described_command(spec: &Spec) -> Value {
         "command": spec.name,
         "description": spec.about,
         "endpoint": spec.endpoint,
+        "queue": spec.queue,
         "kind": "command",
         "flags": spec.flags(),
         "fields": fields,
@@ -78,10 +79,20 @@ fn described_command(spec: &Spec) -> Value {
 /// compact fields and its examples.
 fn readable_command(spec: &Spec) -> String {
     let mut text = format!(
-        "dfs {}\n{}\n\nCalls {} for the complete response, and prints compact rows; --full \
-         prints the complete result.\n\nFlags:\n",
+        "dfs {}\n{}\n\nCalls {} for the complete response",
         spec.name, spec.about, spec.endpoint
     );
+    match spec.queue {
+        Some(queue) => {
+            let _ = write!(
+                text,
+                ". With --input it posts the tasks to {queue} and collects them, unless \
+                 --live sends them Live"
+            );
+        }
+        None => text.push_str(", in parallel requests with --input"),
+    }
+    text.push_str(". It prints compact rows; --full prints the complete result.\n\nFlags:\n");
     for flag in spec.flags() {
         let mut name = flag["name"].as_str().unwrap_or_default().to_owned();
         if let (true, Some(value)) = (name.starts_with("--"), flag["value"].as_str()) {

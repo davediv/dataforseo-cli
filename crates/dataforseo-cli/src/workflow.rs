@@ -50,6 +50,7 @@ use crate::failure::Failure;
 use crate::ledger::{Ledger, NewRun, Run, RunStatus, TaskRecord, TaskStatus};
 use crate::lost;
 use crate::output::{self, counted, items_in, results, summary_tail};
+use crate::polished::Spec;
 use crate::shape::Shape;
 use crate::shell::{self, Reporter, Shell};
 
@@ -177,6 +178,19 @@ pub struct Options {
     pub concurrency: Option<u32>,
     /// The cost cap `--max-cost` gives, in USD.
     pub max_cost: Option<f64>,
+    /// The polished command the run belongs to, which the ledger records. None for a
+    /// generic call.
+    pub command: Option<&'static Spec>,
+    /// Print the command's compact rows rather than the results as they come.
+    pub compact: bool,
+}
+
+impl Options {
+    /// The polished command whose compact rows a run prints: none for a generic call, with
+    /// `--raw`, or when the complete results are asked for.
+    pub fn compact_rows(&self) -> Option<&'static Spec> {
+        self.command.filter(|_| self.compact && !self.raw)
+    }
 }
 
 /// What a run posts: each input as the ledger records it, and the task object it is posted
@@ -249,6 +263,7 @@ pub fn run(
         inputs,
         tag,
         bulk,
+        command: options.command.map(|spec| spec.name.to_owned()),
     })?;
     for task in &mut tasks {
         tag_task(task, &run.tag);
@@ -263,7 +278,7 @@ pub fn run(
     ));
     let poster = Poster::new(shell, &client, &ledger, plan.post, &run, settings.cost_cap);
     let collector = Collector::new(shell, &client, &ledger, options, settings, started);
-    let mut sink = Sink::of_run(shell, shape, bulk);
+    let mut sink = Sink::of_run(shell, shape, bulk).compact(options.compact_rows());
     let positions = (0..tasks.len()).collect();
     let collection = shell::block_on(async {
         poster.post(&mut run, positions, tasks).await?;
@@ -366,7 +381,7 @@ pub fn resume(
         ))
     };
     let collector = Collector::new(shell, &client, ledger, options, settings, started);
-    let mut sink = Sink::of_run(shell, shape, run.bulk);
+    let mut sink = Sink::of_run(shell, shape, run.bulk).compact(options.compact_rows());
     let collection = shell::block_on(async {
         if let Some(poster) = poster {
             poster.post(&mut run, unposted, tasks).await?;

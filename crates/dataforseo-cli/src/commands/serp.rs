@@ -4,7 +4,6 @@
 //! domain and description.
 
 use clap::{Args, Subcommand, ValueEnum};
-use serde_json::Map;
 
 use crate::failure::Failure;
 use crate::locale::GeoArgs;
@@ -17,6 +16,8 @@ pub static ORGANIC: Spec = Spec {
     about: "Google organic results for a query: rank, type, title, URL, domain and \
             description",
     endpoint: "serp/google/organic/live/advanced",
+    queue: Some("serp/google/organic/task_post"),
+    input: "keyword",
     fields: &[
         Field {
             name: "rank",
@@ -54,6 +55,7 @@ pub static ORGANIC: Spec = Spec {
         "serp organic \"best espresso\" --location 2826 --language en --depth 30 --device \
          mobile",
         "serp organic \"rust cli\" --location 2840 --language en --fields rank,url --format csv",
+        "serp organic --input queries.txt --location 2840 --language en > rows.ndjson",
     ],
 };
 
@@ -67,9 +69,13 @@ pub enum SerpCommand {
 /// The flags of `dfs serp organic`.
 #[derive(Debug, Args)]
 pub struct OrganicArgs {
-    /// The search query
-    #[arg(value_name = "QUERY")]
-    pub query: String,
+    /// The search query. Leave it out to give many with --input
+    #[arg(
+        value_name = "QUERY",
+        required_unless_present = "input",
+        conflicts_with = "input"
+    )]
+    pub query: Option<String>,
 
     #[command(flatten)]
     pub geo: GeoArgs,
@@ -112,14 +118,15 @@ pub fn execute(command: SerpCommand, shell: &mut Shell) -> Result<(), Failure> {
 
 /// Runs `dfs serp organic`.
 fn organic(shell: &mut Shell, args: &OrganicArgs) -> Result<(), Failure> {
-    let mut task = Map::new();
-    task.insert("keyword".to_owned(), args.query.clone().into());
-    task.extend(args.geo.resolve(shell, "google")?);
-    if let Some(depth) = args.depth {
-        task.insert("depth".to_owned(), depth.into());
-    }
-    if let Some(device) = args.device {
-        task.insert("device".to_owned(), device.name().into());
-    }
-    polished::call(shell, &ORGANIC, task, &args.call)
+    let base = |shell: &mut Shell| {
+        let mut base = args.geo.resolve(shell, "google")?;
+        if let Some(depth) = args.depth {
+            base.insert("depth".to_owned(), depth.into());
+        }
+        if let Some(device) = args.device {
+            base.insert("device".to_owned(), device.name().into());
+        }
+        Ok(base)
+    };
+    polished::run(shell, &ORGANIC, args.query.as_deref(), &args.call, base)
 }

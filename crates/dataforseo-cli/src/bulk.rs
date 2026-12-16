@@ -35,6 +35,8 @@ use crate::cli::Format;
 use crate::failure::Failure;
 use crate::ledger::{Ledger, NewRun, Run, RunStatus, TaskRecord, TaskStatus};
 use crate::output::{self, RowFormat, counted, items_in, summary_tail};
+use crate::polished::{self, Spec};
+use crate::request::{self, Request};
 use crate::shape::Shape;
 use crate::shell::{self, Shell};
 use crate::workflow::{self, Options};
@@ -152,6 +154,9 @@ pub struct Sink<'a> {
     shell: &'a mut Shell,
     shape: &'a Shape,
     mode: Mode,
+    /// The polished command whose compact rows to print, if any: each row is projected to
+    /// its compact form, and carries its input as the value the command was given.
+    compact: Option<&'static Spec>,
     /// The first failure to print. The run goes on, since its tasks are paid for, and the
     /// failure is reported once it is over.
     unprinted: Option<Failure>,
@@ -182,8 +187,15 @@ impl<'a> Sink<'a> {
             shell,
             shape,
             mode,
+            compact: None,
             unprinted: None,
         }
+    }
+
+    /// The same sink printing the compact rows of `command`, when there is one.
+    pub fn compact(mut self, command: Option<&'static Spec>) -> Self {
+        self.compact = command;
+        self
     }
 
     /// Takes the results of a task: `position` orders them in a single call's document, and
@@ -193,8 +205,16 @@ impl<'a> Sink<'a> {
             outputs.push((position, results));
             return;
         }
+        let input = input.map(|input| match self.compact {
+            Some(spec) => spec.input_of(input),
+            None => input.clone(),
+        });
         for row in output::rows(Value::Array(results)) {
-            let row = match input {
+            let row = match self.compact {
+                Some(spec) => spec.compact(&row),
+                None => row,
+            };
+            let row = match &input {
                 Some(input) => with_input(input, row),
                 None => row,
             };
@@ -252,7 +272,16 @@ impl<'a> Sink<'a> {
                 }
                 outputs.sort_by_key(|(position, _)| *position);
                 let whole = outputs.into_iter().flat_map(|(_, output)| output).collect();
-                self.shape.print(self.shell, Value::Array(whole))
+                match self.compact {
+                    Some(spec) => {
+                        let rows = output::rows(Value::Array(whole))
+                            .iter()
+                            .map(|row| spec.compact(row))
+                            .collect();
+                        polished::print_compact(self.shell, self.shape, rows, &spec.columns())
+                    }
+                    None => self.shape.print(self.shell, Value::Array(whole)),
+                }
             }
             Mode::Gathered(rows) => match RowFormat::of(self.shell.options().format) {
                 Some(format) => output::print_rows(self.shell, format, rows, self.shape.columns()),
@@ -279,6 +308,28 @@ fn with_input(input: &Value, row: Value) -> Value {
         }
     }
     Value::Object(fields)
+}
+
+/// Prints the requests a bulk run would send instead of sending them: `request` with each
+/// `batch` of tasks as its body, in order.
+pub fn dry_run(
+    shell: &mut Shell,
+    shape: &Shape,
+    request: &Request,
+    tasks: Vec<Map<String, Value>>,
+    batch: usize,
+) -> Result<(), Failure> {
+    let mut planned = Vec::new();
+    let mut tasks = tasks.into_iter().map(Value::Object).peekable();
+    while tasks.peek().is_some() {
+        let body = Value::Array(tasks.by_ref().take(batch).collect());
+        let one = Request {
+            body: Some(body),
+            ..request.clone()
+        };
+        planned.push(request::planned(shell, &one)?);
+    }
+    shape.print(shell, Value::Array(planned))
 }
 
 /// What a request spawned onto the runtime gave. A panic inside it goes on unwinding here,
@@ -308,6 +359,10 @@ pub struct Live {
     /// Send a request whose reply was lost once more: a Live call leaves nothing behind on
     /// the API's side (see [`crate::lost`]).
     pub retry_lost: bool,
+    /// The polished command the run belongs to. See [`Options::command`].
+    pub command: Option<&'static Spec>,
+    /// Print the command's compact rows. See [`Options::compact`].
+    pub compact: bool,
 }
 
 /// Sends a bulk run's tasks as Live requests, as many at once as the concurrency and the
@@ -327,6 +382,8 @@ pub fn live(shell: &mut Shell, shape: &Shape, live: Live, started: Instant) -> R
         wait_limit: None,
         concurrency: live.concurrency,
         max_cost: live.max_cost,
+        command: live.command,
+        compact: live.compact,
     };
     let (settings, credentials) = workflow::settings(shell, &options)?;
     let sandbox = shell.options().sandbox;
@@ -339,6 +396,7 @@ pub fn live(shell: &mut Shell, shape: &Shape, live: Live, started: Instant) -> R
         inputs: live.inputs,
         tag: None,
         bulk: true,
+        command: live.command.map(|spec| spec.name.to_owned()),
     })?;
     shell.note(&format!(
         "run {}: sending {} to {}, {} at a time",
@@ -355,6 +413,7 @@ pub fn live(shell: &mut Shell, shape: &Shape, live: Live, started: Instant) -> R
         concurrency: settings.concurrency,
         cost_cap: settings.cost_cap,
         retry_lost: live.retry_lost,
+        compact: options.compact_rows(),
     };
     let work = live.tasks.into_iter().enumerate().collect();
     sender.run(shell, shape, run, work, started)
@@ -402,6 +461,7 @@ pub fn resume(
         retry_lost: Catalogue::embedded()
             .get(&run.endpoint)
             .is_some_and(|endpoint| endpoint.kind() == Kind::Live),
+        compact: options.compact_rows(),
     };
     sender.run(shell, shape, run, work, started)
 }
@@ -416,6 +476,8 @@ struct Sender<'a> {
     /// The run's cost cap, in USD.
     cost_cap: f64,
     retry_lost: bool,
+    /// The polished command whose compact rows to print, if any.
+    compact: Option<&'static Spec>,
 }
 
 /// What sending a bulk run's tasks gave.
@@ -442,7 +504,7 @@ impl Sender<'_> {
         work: Vec<(usize, Map<String, Value>)>,
         started: Instant,
     ) -> Result<(), Failure> {
-        let mut sink = Sink::of_run(shell, shape, true);
+        let mut sink = Sink::of_run(shell, shape, true).compact(self.compact);
         let sent = shell::block_on(self.send(&mut run, work, &mut sink))??;
         let printed = sink.finish();
         conclude(

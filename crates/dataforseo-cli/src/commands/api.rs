@@ -203,11 +203,14 @@ pub fn execute(args: ApiArgs, shell: &mut Shell) -> Result<(), Failure> {
         wait_limit: args.wait_limit,
         concurrency: args.concurrency,
         max_cost: args.max_cost,
+        command: None,
+        compact: false,
     };
     if let Some(source) = args.input.as_deref() {
         let tasks = bulk_tasks(shell, endpoint, source, request.body.take())?;
         if args.dry_run {
-            return bulk_dry_run(shell, &shape, &request, tasks, plan.is_some());
+            let batch = if plan.is_some() { bulk::POST_BATCH } else { 1 };
+            return bulk::dry_run(shell, &shape, &request, tasks.tasks, batch);
         }
         return match plan {
             Some(plan) => workflow::run(shell, &shape, plan, tasks, options, started),
@@ -222,6 +225,8 @@ pub fn execute(args: ApiArgs, shell: &mut Shell) -> Result<(), Failure> {
                     concurrency: args.concurrency,
                     max_cost: args.max_cost,
                     retry_lost: live,
+                    command: None,
+                    compact: false,
                 };
                 bulk::live(shell, &shape, live, started)
             }
@@ -456,29 +461,6 @@ fn check_line(endpoint: &Endpoint, line: &Line) -> Result<(), Failure> {
         }
     }
     Ok(())
-}
-
-/// Prints the requests a bulk run would send instead of sending them: one task post per
-/// batch on a task-post endpoint (`queued`), one Live request per task otherwise.
-fn bulk_dry_run(
-    shell: &mut Shell,
-    shape: &Shape,
-    request: &Request,
-    tasks: Tasks,
-    queued: bool,
-) -> Result<(), Failure> {
-    let size = if queued { bulk::POST_BATCH } else { 1 };
-    let mut planned_requests = Vec::new();
-    let mut tasks = tasks.tasks.into_iter().map(Value::Object).peekable();
-    while tasks.peek().is_some() {
-        let body = Value::Array(tasks.by_ref().take(size).collect());
-        let one = Request {
-            body: Some(body),
-            ..request.clone()
-        };
-        planned_requests.push(request::planned(shell, &one)?);
-    }
-    shape.print(shell, Value::Array(planned_requests))
 }
 
 /// The body `--data` gives: inline JSON, `@FILE` or `-` for stdin.

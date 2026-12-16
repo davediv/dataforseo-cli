@@ -67,6 +67,8 @@ pub struct NewRun {
     pub tag: Option<String>,
     /// Whether the run reads its inputs from `--input`. See [`Run::bulk`].
     pub bulk: bool,
+    /// The polished command that started the run. See [`Run::command`].
+    pub command: Option<String>,
 }
 
 /// One run as the ledger records it.
@@ -95,6 +97,11 @@ pub struct Run {
     /// the input it belongs to, and a resume prints them the same way.
     #[serde(default, skip_serializing_if = "is_false")]
     pub bulk: bool,
+    /// The polished command that started the run, such as `serp organic`: its rows print
+    /// in that command's compact form, and a resume prints them the same way. None for a
+    /// generic call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
     /// Where the run is.
     pub status: RunStatus,
     /// What the run has spent so far, in USD: the sum of the costs the API reported.
@@ -266,6 +273,7 @@ impl Ledger {
             results: new.results,
             sandbox: new.sandbox,
             bulk: new.bulk,
+            command: new.command,
             status: RunStatus::Posting,
             cost: 0.0,
             started_at,
@@ -752,6 +760,7 @@ mod tests {
             sandbox: false,
             tag: "r".to_owned(),
             bulk: false,
+            command: None,
             status: RunStatus::StoppedAtCostCap,
             cost: 0.0,
             started_at: 0,
