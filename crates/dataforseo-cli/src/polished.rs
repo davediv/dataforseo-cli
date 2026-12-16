@@ -144,8 +144,9 @@ pub struct CallArgs {
     #[arg(long)]
     pub raw: bool,
 
-    /// Print the method, URL and body of the request instead of sending it. Needs no
-    /// credentials and costs nothing
+    /// Print the method, URL and body of the request instead of sending it. Costs nothing,
+    /// and needs no credentials unless a location or language name must be looked up in a
+    /// list not cached yet
     #[arg(long)]
     pub dry_run: bool,
 

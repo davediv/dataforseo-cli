@@ -21,6 +21,7 @@ pub mod exit;
 pub mod failure;
 mod files;
 pub mod ledger;
+mod locale;
 mod lost;
 mod output;
 mod pages;

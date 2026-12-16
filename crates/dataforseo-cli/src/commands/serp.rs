@@ -4,9 +4,10 @@
 //! domain and description.
 
 use clap::{Args, Subcommand, ValueEnum};
-use serde_json::{Map, Value};
+use serde_json::Map;
 
 use crate::failure::Failure;
+use crate::locale::GeoArgs;
 use crate::polished::{self, CallArgs, Field, Spec};
 use crate::shell::Shell;
 
@@ -85,48 +86,6 @@ pub struct OrganicArgs {
     pub call: CallArgs,
 }
 
-/// Where and in which language to search.
-#[derive(Debug, Args)]
-pub struct GeoArgs {
-    /// Where to search: a location code such as 2840, or a full location name such as
-    /// "London,England,United Kingdom"
-    #[arg(long, value_name = "LOCATION")]
-    pub location: Option<String>,
-
-    /// The language of the search: a code such as en, or a name such as English
-    #[arg(long, value_name = "LANGUAGE")]
-    pub language: Option<String>,
-}
-
-impl GeoArgs {
-    /// Adds the location and language to a task: a code as `location_code` or
-    /// `language_code`, a name as `location_name` or `language_name`.
-    pub fn add_to(&self, task: &mut Map<String, Value>) {
-        if let Some(location) = self.location.as_deref().map(str::trim) {
-            match location.parse::<u64>() {
-                Ok(code) => task.insert("location_code".to_owned(), code.into()),
-                Err(_) => task.insert("location_name".to_owned(), location.into()),
-            };
-        }
-        if let Some(language) = self.language.as_deref().map(str::trim) {
-            let field = if is_language_code(language) {
-                "language_code"
-            } else {
-                "language_name"
-            };
-            task.insert(field.to_owned(), language.into());
-        }
-    }
-}
-
-/// Whether a language is given by its code, such as `en` or `zh-TW`, rather than its name.
-fn is_language_code(language: &str) -> bool {
-    let (base, region) = language.split_once('-').unwrap_or((language, ""));
-    (2..=3).contains(&base.len())
-        && base.chars().all(|c| c.is_ascii_alphabetic())
-        && region.chars().all(|c| c.is_ascii_alphanumeric())
-}
-
 /// A device a search is made from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Device {
@@ -155,7 +114,7 @@ pub fn execute(command: SerpCommand, shell: &mut Shell) -> Result<(), Failure> {
 fn organic(shell: &mut Shell, args: &OrganicArgs) -> Result<(), Failure> {
     let mut task = Map::new();
     task.insert("keyword".to_owned(), args.query.clone().into());
-    args.geo.add_to(&mut task);
+    task.extend(args.geo.resolve(shell, "google")?);
     if let Some(depth) = args.depth {
         task.insert("depth".to_owned(), depth.into());
     }
@@ -163,19 +122,4 @@ fn organic(shell: &mut Shell, args: &OrganicArgs) -> Result<(), Failure> {
         task.insert("device".to_owned(), device.name().into());
     }
     polished::call(shell, &ORGANIC, task, &args.call)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_language_code_is_told_from_a_name() {
-        for code in ["en", "pt", "zh-TW", "haw"] {
-            assert!(is_language_code(code), "{code}");
-        }
-        for name in ["English", "Portuguese (Brazil)", "e", ""] {
-            assert!(!is_language_code(name), "{name}");
-        }
-    }
 }

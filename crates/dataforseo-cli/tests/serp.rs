@@ -195,9 +195,9 @@ fn a_dry_run_prints_the_request_and_sends_nothing() {
         "organic",
         "rust cli",
         "--location",
-        "London,England,United Kingdom",
+        "2826",
         "--language",
-        "English",
+        "en",
         "--depth",
         "30",
         "--device",
@@ -212,8 +212,8 @@ fn a_dry_run_prints_the_request_and_sends_nothing() {
         planned["body"],
         json!([{
             "keyword": "rust cli",
-            "location_name": "London,England,United Kingdom",
-            "language_name": "English",
+            "location_code": 2826,
+            "language_code": "en",
             "depth": 30,
             "device": "mobile",
         }])
