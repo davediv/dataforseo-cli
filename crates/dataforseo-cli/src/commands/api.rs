@@ -6,7 +6,12 @@
 //! of sending it.
 //!
 //! Live and task-result calls request DataForSEO's trimmed response (see
-//! [`dataforseo_client::trimmed_path`]) unless `--full` is given. It reports no cost.
+//! [`dataforseo_client::trimmed_path`]) unless `--full` is given. It reports no cost, so a
+//! fan-out, which the cost cap holds, asks for the complete response: many Live requests
+//! (`--input`), or the pages of a call whose `limit` is above one page.
+//!
+//! A call that asks for more rows than one page, 1,000, is sent page by page and printed as
+//! one result (see [`crate::pages`]).
 //!
 //! stdout carries the unwrapped result alone: the `result` of every task, in one JSON
 //! array. stderr carries one summary line with the status, the number of tasks and items,
@@ -33,7 +38,9 @@ use serde_json::{Map, Value, json};
 
 use crate::bulk::{self, Line};
 use crate::config::{MAX_CONCURRENCY, parse_max_cost};
+use crate::exit::FailureKind;
 use crate::failure::Failure;
+use crate::pages::{self, PAGE, Pages, Paging};
 use crate::request::Request;
 use crate::shape::{Shape, ShapeArgs};
 use crate::shell::Shell;
@@ -94,7 +101,8 @@ pub struct ApiArgs {
     /// Request the complete response. Without --full, Live and task-result calls request
     /// the trimmed response (the path with .ai appended): empty fields removed, numbers
     /// rounded, no cost reported, and limit and depth default to 10 unless the request sets
-    /// them
+    /// them. A fan-out held to the cost cap, --input or a limit above 1000, requests the
+    /// complete response
     #[arg(long)]
     pub full: bool,
 
@@ -175,9 +183,13 @@ pub fn execute(args: ApiArgs, shell: &mut Shell) -> Result<(), Failure> {
         .transpose()?;
     let method = args.method.map(Method::from);
     let mut request = request::build(endpoint, path, &args.parameters, body, method)?;
-    // A Live fan-out asks for the complete response: the trimmed one reports no cost, and
-    // the cost cap counts the cost each response reports.
-    let fan_out = args.input.is_some() && plan.is_none();
+    // A call that asks for more rows than one page is paged (see [`crate::pages`]).
+    let paging = (args.input.is_none() && plan.is_none())
+        .then(|| endpoint.and_then(|endpoint| Paging::of(endpoint, request.body.as_ref())))
+        .flatten();
+    // A fan-out, many Live requests or many pages, asks for the complete response: the
+    // trimmed one reports no cost, and the cost cap counts the cost each response reports.
+    let fan_out = (args.input.is_some() && plan.is_none()) || paging.is_some();
     if fan_out && trimmed {
         shell.warn(
             "trimmed responses report no cost, so the cost cap cannot stop this run: leave \
@@ -224,6 +236,15 @@ pub fn execute(args: ApiArgs, shell: &mut Shell) -> Result<(), Failure> {
         let tasks = Tasks::of_body(request.body)?;
         return workflow::run(shell, &shape, plan, tasks, options, started);
     }
+    if let Some(paging) = paging {
+        let call = Paged {
+            path: &request.path,
+            paging: &paging,
+            options,
+            retry_lost: live,
+        };
+        return call.send(shell, &shape, started);
+    }
 
     let client = credentials::client(shell)?;
     let body = request.body.as_ref();
@@ -269,6 +290,100 @@ pub fn execute(args: ApiArgs, shell: &mut Shell) -> Result<(), Failure> {
     // printing made of it.
     shell.note(&summary);
     output::conclude(shell, failure, printed)
+}
+
+/// A call that asks for more rows than one page.
+struct Paged<'a> {
+    path: &'a str,
+    paging: &'a Paging,
+    options: Options,
+    /// Send a page whose reply was lost once more, as a Live call is.
+    retry_lost: bool,
+}
+
+impl Paged<'_> {
+    /// Asks for the call's pages one after another (see [`pages::fetch`]), under the cost
+    /// cap, and prints the rows of every page as one result. A page that fails after the
+    /// first, or the cost cap, stops the paging: the rows of the pages before it are printed,
+    /// and the command ends in that failure, or exits 7.
+    fn send(&self, shell: &mut Shell, shape: &Shape, started: Instant) -> Result<(), Failure> {
+        let (settings, credentials) = workflow::settings(shell, &self.options)?;
+        let sandbox = shell.options().sandbox;
+        let client = credentials::connect(shell, credentials, sandbox)?;
+        shell.note(&format!(
+            "asking for {} rows in pages of up to {PAGE}",
+            self.paging.wanted()
+        ));
+        let fetched = pages::fetch(
+            &client,
+            self.path,
+            self.paging,
+            settings.cost_cap,
+            self.retry_lost,
+        );
+        let pages = shell.block_on(fetched)??;
+        let Some(first) = pages.responses.first() else {
+            return Err(Failure::unexpected("the paging sent no request"));
+        };
+
+        let tasks = first.tasks().len();
+        let failed = first.failed_tasks().count();
+        let summary = format!(
+            "{} {} · {}{}",
+            first.status_code(),
+            first.status_message(),
+            output::counted(pages.responses.len(), "page"),
+            output::summary_tail(
+                failed,
+                usize::try_from(pages.rows).unwrap_or(usize::MAX),
+                pages.cost,
+                started.elapsed()
+            )
+        );
+        let failure = match first.check() {
+            Err(error) => Some(Failure::from(&error).of_tasks(failed, tasks)),
+            Ok(()) if pages.capped => Some(self.cost_cap_failure(&pages, settings.cost_cap)),
+            Ok(()) => pages.stopped,
+        };
+        let printed = if self.options.raw {
+            let raw = pages.responses.into_iter().map(Response::into_raw);
+            shape.print(shell, Value::Array(raw.collect()))
+        } else if failed > 0 && failed == tasks {
+            Ok(())
+        } else {
+            let results = pages::merged(pages.responses, self.paging.token());
+            shape.print(shell, Value::Array(results))
+        };
+        shell.note(&summary);
+        output::conclude(shell, failure, printed)
+    }
+
+    /// The failure of a call whose paging the cost cap stopped.
+    fn cost_cap_failure(&self, pages: &Pages, cost_cap: f64) -> Failure {
+        let rest = match self.paging.token() {
+            None => format!(
+                "for the rows left with offset={}",
+                self.paging.offset_after(pages.rows)
+            ),
+            Some(token) => format!(
+                "for the rows after these with the {} the result carries",
+                token.name()
+            ),
+        };
+        Failure::new(
+            FailureKind::CostCap,
+            format!(
+                "the cost cap of {} USD was reached after {}, which cost {} USD: {} of the {} \
+                 rows asked for were fetched",
+                output::cost(cost_cap),
+                output::counted(pages.responses.len(), "page"),
+                output::cost(pages.cost.unwrap_or_default()),
+                pages.rows,
+                self.paging.wanted()
+            ),
+        )
+        .with_hint(format!("Ask again with a higher --max-cost, or {rest}."))
+    }
 }
 
 /// The warning for a path the catalogue does not hold, naming the nearest path it does.
