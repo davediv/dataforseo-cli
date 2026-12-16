@@ -1,11 +1,13 @@
 //! The Standard task workflow: post the tasks, record the run in the ledger, wait for the
 //! tasks, and collect their results.
 //!
-//! `dfs api <…/task_post> --wait` runs it. The run is recorded before anything is posted,
-//! its id goes on stderr before any waiting, and every task is tagged with it unless the
-//! caller tagged the task. The results come from the endpoint's `task_get` sibling (its
-//! `advanced` variant unless another is asked for), trimmed unless `--full` is given, and
-//! are printed as a Live call prints its results.
+//! `dfs api <…/task_post> --wait` runs it, and so does `--input` on a task-post endpoint.
+//! The run is recorded before anything is posted, its id goes on stderr before any waiting,
+//! and every task is tagged with it unless the caller tagged the task. The tasks are posted
+//! [`POST_BATCH`] to a request. The results come from the endpoint's `task_get` sibling (its
+//! `advanced` variant unless another is asked for), several asked for at once, trimmed
+//! unless `--full` is given. A single call prints them as a Live call prints its results; a
+//! bulk run streams their rows as each task completes (see [`crate::bulk`]).
 //!
 //! Waiting is bounded by the wait limit: 100 seconds unless the config file or a flag sets
 //! another. At the limit the command prints what it collected, the run id and the command
@@ -25,18 +27,19 @@ use std::time::{Duration, Instant as StdInstant};
 use dataforseo_client::catalogue::{Catalogue, Endpoint, Kind, placeholder};
 use dataforseo_client::{Client, Error, ErrorKind, Response, Task, trimmed_path};
 use serde_json::{Map, Value};
+use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until, timeout_at};
 
-use crate::config::{ConfigFile, DEFAULT_WAIT_LIMIT};
+use crate::bulk::{POST_BATCH, Sink, finished};
+use crate::config::{Config, ConfigFile, DEFAULT_CONCURRENCY, DEFAULT_WAIT_LIMIT, MAX_CONCURRENCY};
 use crate::credentials::{self, Credentials};
 use crate::env::PROFILE_VAR;
 use crate::exit::FailureKind;
 use crate::failure::Failure;
 use crate::ledger::{Ledger, NewRun, Run, RunStatus, TaskRecord, TaskStatus};
 use crate::output::{self, counted, items_in, results, summary_tail};
-use crate::request::Request;
 use crate::shape::Shape;
-use crate::shell::Shell;
+use crate::shell::{self, Reporter, Shell};
 
 /// How long to wait between two rounds of asking for the results of queued tasks.
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
@@ -158,21 +161,61 @@ pub struct Options {
     pub full: bool,
     /// The wait limit `--wait-limit` gives, in seconds.
     pub wait_limit: Option<u64>,
+    /// How many requests `--concurrency` sends at once.
+    pub concurrency: Option<u32>,
 }
 
-/// Runs the workflow for `request`, a call to `plan`'s task-post endpoint: records the run,
+/// What a run posts: each input as the ledger records it, and the task object it is posted
+/// as, in the same order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tasks {
+    /// What the run was asked to do. See [`Run::inputs`].
+    pub inputs: Vec<Value>,
+    /// The task each input is posted as.
+    pub tasks: Vec<Map<String, Value>>,
+    /// Whether the inputs came from `--input`. See [`Run::bulk`].
+    pub bulk: bool,
+}
+
+impl Tasks {
+    /// The tasks of a request body, each its own input: the objects of its list, or the
+    /// body itself when it is one object.
+    pub fn of_body(body: Option<Value>) -> Result<Self, Failure> {
+        let tasks = tasks_of(body)?;
+        Ok(Self {
+            inputs: tasks.iter().cloned().map(Value::Object).collect(),
+            tasks,
+            bulk: false,
+        })
+    }
+}
+
+/// What a run reads from its flags and the config file, besides the credentials.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Settings {
+    /// The longest the run waits for its tasks.
+    pub limit: Duration,
+    /// How many requests it sends at once.
+    pub concurrency: usize,
+}
+
+/// Runs the workflow for `tasks`, posted to `plan`'s task-post endpoint: records the run,
 /// posts its tasks, waits for them and prints their results. `started` is when the command
 /// started: the wait limit counts from it.
 pub fn run(
     shell: &mut Shell,
     shape: &Shape,
     plan: Plan<'_>,
-    request: Request,
+    tasks: Tasks,
     options: Options,
     started: StdInstant,
 ) -> Result<(), Failure> {
-    let mut tasks = tasks_of(request.body)?;
-    let (limit, credentials) = settings(shell, options.wait_limit)?;
+    let Tasks {
+        inputs,
+        mut tasks,
+        bulk,
+    } = tasks;
+    let (settings, credentials) = settings(shell, options.wait_limit, options.concurrency)?;
     let sandbox = shell.options().sandbox;
     let client = credentials::connect(shell, credentials, sandbox)?;
     let ledger = shell.ledger()?;
@@ -186,8 +229,9 @@ pub fn run(
         endpoint: plan.post.path().to_owned(),
         results: plan.results.path().to_owned(),
         sandbox,
-        inputs: tasks.iter().cloned().map(Value::Object).collect(),
+        inputs,
         tag,
+        bulk,
     })?;
     for task in &mut tasks {
         if task.get("tag").is_none_or(Value::is_null) {
@@ -200,26 +244,23 @@ pub fn run(
         run.id,
         counted(tasks.len(), "task"),
         plan.post.path(),
-        limit.as_secs()
+        settings.limit.as_secs()
     ));
-    let collector = Collector::new(shell, &client, &ledger, options, started + limit);
-    let reader: &Shell = shell;
-    let collection = reader.block_on(async {
-        let posted = {
-            // The body is only needed until it is sent.
-            let body = Value::Array(tasks.into_iter().map(Value::Object).collect());
-            client
-                .request(request.method, &request.path, Some(&body))
-                .await
-        };
-        let response = match posted {
-            Ok(response) => response,
-            Err(error) => return Err(unposted(reader, &ledger, &run, &error)),
-        };
-        record_posted(&ledger, &mut run, &response)?;
-        collector.collect(&mut run, true).await
-    })??;
-    finish(shell, shape, &run, collection, limit, started)
+    let poster = Poster {
+        client: &client,
+        ledger: &ledger,
+        reporter: shell.reporter(),
+        path: plan.post.path(),
+        resume: resume_hint(shell, &run.id),
+    };
+    let collector = Collector::new(shell, &client, &ledger, options, settings, started);
+    let mut sink = Sink::of_run(shell, shape, bulk);
+    let collection = shell::block_on(async {
+        poster.post(&mut run, tasks).await?;
+        collector.collect(&mut run, true, &mut sink).await
+    })?;
+    let printed = sink.finish();
+    finish(shell, &run, collection?, printed, settings.limit, started)
 }
 
 /// Collects a recorded run again, without posting, and prints its results as [`run`]
@@ -237,9 +278,10 @@ pub fn resume(
         return Err(expired_failure(&run.id));
     }
     if run.results.is_empty() {
-        return Err(Failure::unexpected(format!(
-            "run {} records no endpoint to collect its results from",
-            run.id
+        return Err(Failure::usage(format!(
+            "run {} has no results to collect: its tasks went to {}, which answers at once \
+             and keeps no results",
+            run.id, run.endpoint
         )));
     }
     if run.tasks.is_empty() {
@@ -255,29 +297,47 @@ pub fn resume(
             run.tag
         )));
     }
-    let (limit, credentials) = settings(shell, options.wait_limit)?;
+    let (settings, credentials) = settings(shell, options.wait_limit, options.concurrency)?;
     let client = credentials::connect(shell, credentials, run.sandbox)?;
-    let collector = Collector::new(shell, &client, ledger, options, started + limit);
-    let collection = shell.block_on(collector.collect(&mut run, false))??;
-    finish(shell, shape, &run, collection, limit, started)
+    let collector = Collector::new(shell, &client, ledger, options, settings, started);
+    let mut sink = Sink::of_run(shell, shape, run.bulk);
+    let collection = shell::block_on(collector.collect(&mut run, false, &mut sink))?;
+    let printed = sink.finish();
+    finish(shell, &run, collection?, printed, settings.limit, started)
 }
 
-/// The wait limit and the credentials of a run, from one reading of the config file at
-/// most. The limit is the flag's, else the config file's, else 100 seconds.
-fn settings(shell: &Shell, flag: Option<u64>) -> Result<(Duration, Credentials), Failure> {
-    let (seconds, credentials) = match (flag, credentials::from_env(shell.env())) {
-        (Some(seconds), Some(credentials)) => (seconds, credentials),
-        (flag, from_env) => {
+/// The settings and the credentials of a run, from one reading of the config file at most.
+/// The wait limit is the flag's, else the config file's, else 100 seconds; the concurrency
+/// the flag's, else the config file's, else 5, and never more than 30.
+pub fn settings(
+    shell: &Shell,
+    wait_limit: Option<u64>,
+    concurrency: Option<u32>,
+) -> Result<(Settings, Credentials), Failure> {
+    let (config, credentials) = match credentials::from_env(shell.env()) {
+        // Nothing is left to read from the file.
+        Some(credentials) if wait_limit.is_some() && concurrency.is_some() => {
+            (Config::default(), credentials)
+        }
+        Some(credentials) => (ConfigFile::open(shell)?.1, credentials),
+        None => {
             let (_, config, profile) = ConfigFile::open(shell)?;
-            let seconds = flag.or(config.wait_limit).unwrap_or(DEFAULT_WAIT_LIMIT);
-            let credentials = match from_env {
-                Some(credentials) => credentials,
-                None => credentials::of_profile(&config, profile)?,
-            };
-            (seconds, credentials)
+            let credentials = credentials::of_profile(&config, profile)?;
+            (config, credentials)
         }
     };
-    Ok((Duration::from_secs(seconds), credentials))
+    let seconds = wait_limit
+        .or(config.wait_limit)
+        .unwrap_or(DEFAULT_WAIT_LIMIT);
+    let concurrency = concurrency
+        .or(config.concurrency)
+        .unwrap_or(DEFAULT_CONCURRENCY)
+        .clamp(1, MAX_CONCURRENCY);
+    let settings = Settings {
+        limit: Duration::from_secs(seconds),
+        concurrency: usize::try_from(concurrency).unwrap_or(1),
+    };
+    Ok((settings, credentials))
 }
 
 /// The command that collects a run again. It names the profile `--profile` or
@@ -318,27 +378,101 @@ fn tasks_of(body: Option<Value>) -> Result<Vec<Map<String, Value>>, Failure> {
     Ok(tasks)
 }
 
-/// What becomes of the run when posting its tasks failed. A request that went out and got
-/// no reply may have reached the API, so its run is kept, with a warning naming its tag; any
-/// other failure posted nothing, and its run is deleted.
-fn unposted(shell: &Shell, ledger: &Ledger, run: &Run, error: &Error) -> Failure {
-    if error.kind() == ErrorKind::Network && !error.is_connect_failure() {
-        shell.warn(&format!(
-            "run {} is kept: its tasks may have reached the API without a reply, tagged {}",
-            run.id, run.tag
-        ));
-    } else if let Err(unrecorded) = ledger.delete(&run.id) {
-        shell.warn(unrecorded.message());
-    }
-    Failure::from(error)
+/// The hint that names the command that collects a run again, at no cost.
+fn resume_hint(shell: &Shell, id: &str) -> String {
+    format!(
+        "Collect the rest later, at no cost, with `{}`.",
+        resume_command(shell, id)
+    )
 }
 
-/// Records the tasks the API accepted, and what they cost, in the run. When it accepted none
-/// there is nothing to collect: the run is deleted, and the first task's failure returned.
-fn record_posted(ledger: &Ledger, run: &mut Run, response: &Response) -> Result<(), Failure> {
-    for (input, task) in response.tasks().iter().enumerate() {
+/// Posts a run's tasks.
+struct Poster<'a> {
+    client: &'a Client,
+    ledger: &'a Ledger,
+    reporter: Reporter,
+    /// The task-post endpoint.
+    path: &'a str,
+    /// The hint that names the command that collects the run again.
+    resume: String,
+}
+
+impl Poster<'_> {
+    /// Posts `tasks`, [`POST_BATCH`] to a request, and records in the run each task the API
+    /// accepted, which input it covers, and what it cost.
+    ///
+    /// A post that fails stops the posting. When no task was posted before it, see
+    /// [`Poster::unposted`]; otherwise the run is kept with the tasks it has, to be collected
+    /// by a resume. When the API accepted no task at all there is nothing to collect: the run
+    /// is deleted, and the first task's failure returned.
+    async fn post(&self, run: &mut Run, tasks: Vec<Map<String, Value>>) -> Result<(), Failure> {
+        let mut first_failure = None;
+        let mut offset = 0;
+        for batch in batches(tasks, POST_BATCH) {
+            let count = batch.len();
+            let body = Value::Array(batch.into_iter().map(Value::Object).collect());
+            let response = match self.client.post(self.path, &body).await {
+                Ok(response) => response,
+                Err(error) if run.tasks.is_empty() => return Err(self.unposted(run, &error)),
+                Err(error) => {
+                    self.ledger.save(run)?;
+                    return Err(Failure::from(&error).with_hint(self.resume.clone()));
+                }
+            };
+            if first_failure.is_none() {
+                first_failure = response.check().err();
+            }
+            record_posted(run, offset, &response);
+            offset += count;
+            self.ledger.save(run)?;
+        }
+        if run
+            .tasks
+            .iter()
+            .all(|task| task.status == TaskStatus::Failed)
+        {
+            self.ledger.delete(&run.id)?;
+            return Err(match first_failure {
+                Some(first) => Failure::from(&first),
+                None => Failure::unexpected("the API accepted the request but created no task"),
+            });
+        }
+        run.status = RunStatus::Waiting;
+        self.ledger.save(run)
+    }
+
+    /// What becomes of the run when its first post failed. A request that went out and got
+    /// no reply may have reached the API, so its run is kept, with a warning naming its tag;
+    /// any other failure posted nothing, and its run is deleted.
+    fn unposted(&self, run: &Run, error: &Error) -> Failure {
+        if error.kind() == ErrorKind::Network && !error.is_connect_failure() {
+            self.reporter.warn(&format!(
+                "run {} is kept: its tasks may have reached the API without a reply, tagged {}",
+                run.id, run.tag
+            ));
+        } else if let Err(unrecorded) = self.ledger.delete(&run.id) {
+            self.reporter.warn(unrecorded.message());
+        }
+        Failure::from(error)
+    }
+}
+
+/// `items` in batches of at most `size`, in order.
+fn batches<T>(items: Vec<T>, size: usize) -> Vec<Vec<T>> {
+    let mut items = items.into_iter().peekable();
+    let mut batches = Vec::new();
+    while items.peek().is_some() {
+        batches.push(items.by_ref().take(size).collect());
+    }
+    batches
+}
+
+/// Records in the run the tasks one post created, and what they cost. The post's tasks
+/// cover the inputs from `offset` on, one each, in order.
+fn record_posted(run: &mut Run, offset: usize, response: &Response) {
+    for (position, task) in response.tasks().iter().enumerate() {
         let Some(id) = task.id() else { continue };
-        let mut record = TaskRecord::queued(id, [input]);
+        let mut record = TaskRecord::queued(id, [offset + position]);
         record.status_code = task.status_code();
         record.cost = task.cost();
         if let Some(error) = task.error() {
@@ -347,16 +481,7 @@ fn record_posted(ledger: &Ledger, run: &mut Run, response: &Response) -> Result<
         }
         run.tasks.push(record);
     }
-    run.cost = response.total_cost().unwrap_or_default();
-    if response.successful_tasks().next().is_none() {
-        ledger.delete(&run.id)?;
-        return Err(match response.check() {
-            Err(first) => Failure::from(&first),
-            Ok(()) => Failure::unexpected("the API accepted the request but created no task"),
-        });
-    }
-    run.status = RunStatus::Waiting;
-    ledger.save(run)
+    run.cost += response.total_cost().unwrap_or_default();
 }
 
 /// Fetches the results of a run's tasks, waiting for those still queued.
@@ -368,14 +493,13 @@ struct Collector<'a> {
     poll: Duration,
     /// When to stop waiting: the wait limit.
     deadline: Instant,
+    /// How many results to ask for at once.
+    concurrency: usize,
 }
 
 /// What collecting a run's tasks gave.
 #[derive(Debug, Default)]
 struct Collection {
-    /// The results of the tasks fetched, in the order of the tasks: their `result` lists
-    /// joined, or each task's whole response with `--raw`.
-    output: Vec<Value>,
     /// How many tasks were fetched.
     fetched: usize,
     /// The rows their results hold.
@@ -420,39 +544,48 @@ impl Fetched {
 }
 
 impl<'a> Collector<'a> {
-    /// A collector that asks `client` and records in `ledger` until `deadline`.
+    /// A collector that asks `client` and records in `ledger` until the wait limit of
+    /// `settings`, counted from `started`.
     fn new(
         shell: &Shell,
         client: &'a Client,
         ledger: &'a Ledger,
         options: Options,
-        deadline: StdInstant,
+        settings: Settings,
+        started: StdInstant,
     ) -> Self {
         Self {
             client,
             ledger,
             options,
             poll: shell.env().poll_interval().unwrap_or(POLL_INTERVAL),
-            deadline: Instant::from_std(deadline),
+            deadline: Instant::from_std(started + settings.limit),
+            concurrency: settings.concurrency,
         }
     }
 
     /// Fetches the result of every task of `run` that has not failed, a task collected
-    /// before included, until each is fetched or failed or the deadline comes. A request
-    /// still running at the deadline is dropped: fetching a result again is free. The run's
-    /// record follows each task collected or failed, and its status says where it ended.
-    /// When the API says a task's results have expired, the run is marked expired and the
-    /// collection stops.
+    /// before included, until each is fetched or failed or the deadline comes, and hands
+    /// each result to `sink` as it comes. Several results are asked for at once, as many as
+    /// the concurrency allows. A request still running at the deadline is dropped: fetching
+    /// a result again is free. The run's record follows each task collected or failed, and
+    /// its status says where it ended. When the API says a task's results have expired, the
+    /// run is marked expired and the collection stops.
     ///
     /// With `wait_first`, one interval passes before the first round, as after posting, when
     /// no task can be ready yet.
-    async fn collect(&self, run: &mut Run, wait_first: bool) -> Result<Collection, Failure> {
+    async fn collect(
+        &self,
+        run: &mut Run,
+        wait_first: bool,
+        sink: &mut Sink<'_>,
+    ) -> Result<Collection, Failure> {
         let deadline = self.deadline;
         let trimmed = !self.options.full
             && Catalogue::embedded()
                 .get(&run.results)
                 .is_some_and(Endpoint::has_trimmed_response);
-        let mut outputs: Vec<Option<Vec<Value>>> = vec![None; run.tasks.len()];
+        let mut fetched = vec![false; run.tasks.len()];
         let mut collection = Collection::default();
         let mut wait = wait_first;
         let mut expired = false;
@@ -462,32 +595,41 @@ impl<'a> Collector<'a> {
             }
             wait = true;
             let mut changed = false;
-            for (index, task) in run.tasks.iter_mut().enumerate() {
-                if task.status == TaskStatus::Failed || outputs[index].is_some() {
-                    continue;
+            let mut waiting = pending(run, &fetched).into_iter();
+            let mut asking = JoinSet::new();
+            loop {
+                while asking.len() < self.concurrency && Instant::now() < deadline {
+                    let Some(index) = waiting.next() else { break };
+                    let client = self.client.clone();
+                    let path = result_path(&run.results, &run.tasks[index].id, trimmed);
+                    asking.spawn(async move { (index, client.get(&path).await) });
                 }
-                if Instant::now() >= deadline {
-                    break 'rounds;
-                }
-                let path = result_path(&run.results, &task.id, trimmed);
-                let Ok(answer) = timeout_at(deadline, self.client.get(&path)).await else {
+                // The requests still running at the deadline are dropped with `asking`.
+                let Ok(joined) = timeout_at(deadline, asking.join_next()).await else {
                     break 'rounds;
                 };
+                let Some(joined) = joined else { break };
+                let (index, answer) = finished(joined);
+                let task = &run.tasks[index];
                 match Fetched::of(answer) {
                     Fetched::Ready(response) => {
                         collection.items += items_in(&response);
-                        outputs[index] = Some(if self.options.raw {
-                            vec![response.into_raw()]
-                        } else {
-                            results(response)
-                        });
+                        collection.fetched += 1;
+                        fetched[index] = true;
                         changed |= task.status != TaskStatus::Collected;
-                        task.status = TaskStatus::Collected;
+                        if self.options.raw {
+                            sink.raw(index, response.into_raw());
+                        } else {
+                            let input = input_of(&run.inputs, task);
+                            sink.task(index, input, results(response));
+                        }
+                        run.tasks[index].status = TaskStatus::Collected;
                     }
                     // Not worth a write of its own: the last save records it.
-                    Fetched::Queued(code) => task.status_code = Some(code),
+                    Fetched::Queued(code) => run.tasks[index].status_code = Some(code),
                     Fetched::Failed(error) => {
                         changed = true;
+                        let task = &mut run.tasks[index];
                         task.status = TaskStatus::Failed;
                         task.status_code = error.api_code();
                         task.message = Some(error.message().to_owned());
@@ -503,7 +645,7 @@ impl<'a> Collector<'a> {
                     }
                 }
             }
-            if !any_pending(run, &outputs) || Instant::now() >= deadline {
+            if pending(run, &fetched).is_empty() || Instant::now() >= deadline {
                 break;
             }
             if changed {
@@ -513,7 +655,7 @@ impl<'a> Collector<'a> {
 
         run.status = if expired {
             RunStatus::Expired
-        } else if !any_pending(run, &outputs) {
+        } else if pending(run, &fetched).is_empty() {
             RunStatus::Complete
         } else if run
             .tasks
@@ -525,12 +667,13 @@ impl<'a> Collector<'a> {
             RunStatus::Waiting
         };
         self.ledger.save(run)?;
-        for output in outputs.into_iter().flatten() {
-            collection.fetched += 1;
-            collection.output.extend(output);
-        }
         Ok(collection)
     }
+}
+
+/// The input a task covers, as the run records it: the first, when it covers several.
+fn input_of<'r>(inputs: &'r [Value], task: &TaskRecord) -> Option<&'r Value> {
+    task.inputs.first().and_then(|&input| inputs.get(input))
 }
 
 /// The failure of a run whose results the API no longer holds.
@@ -543,12 +686,15 @@ fn expired_failure(id: &str) -> Failure {
     .with_hint("Send the request again for new results, which costs again.")
 }
 
-/// Whether a task of the run has neither failed nor been fetched.
-fn any_pending(run: &Run, outputs: &[Option<Vec<Value>>]) -> bool {
+/// The positions of the run's tasks that have neither failed nor been fetched, in order.
+fn pending(run: &Run, fetched: &[bool]) -> Vec<usize> {
     run.tasks
         .iter()
-        .zip(outputs)
-        .any(|(task, output)| task.status != TaskStatus::Failed && output.is_none())
+        .zip(fetched)
+        .enumerate()
+        .filter(|(_, (task, fetched))| task.status != TaskStatus::Failed && !**fetched)
+        .map(|(index, _)| index)
+        .collect()
 }
 
 /// The path that fetches a task's result: the task-result endpoint's, with the task id in
@@ -568,17 +714,17 @@ fn result_path(results: &str, id: &str, trimmed: bool) -> String {
     if trimmed { trimmed_path(&path) } else { path }
 }
 
-/// Prints what a collection gave: the results fetched on stdout, the run's summary on
-/// stderr, and the failure the run ended in, if any. Expired results end it as rejected
-/// (exit 4); a failure that stopped the collection, such as a network failure, as that
-/// failure, with the resume command in its hint; tasks still queued at the wait limit
-/// `limit` (exit 6); failed tasks in a failure of their own (exit 4) or a partial failure
-/// (exit 5).
+/// Ends a run once its results are printed (`printed` says how that went): the run's
+/// summary goes on stderr, then the failure the run ended in, if any. Expired results end it
+/// as rejected (exit 4); a failure that stopped the collection, such as a network failure,
+/// as that failure, with the resume command in its hint; tasks still queued at the wait
+/// limit `limit` (exit 6); failed tasks in a failure of their own (exit 4) or a partial
+/// failure (exit 5).
 fn finish(
-    shell: &mut Shell,
-    shape: &Shape,
+    shell: &Shell,
     run: &Run,
     collection: Collection,
+    printed: Result<(), Failure>,
     limit: Duration,
     started: StdInstant,
 ) -> Result<(), Failure> {
@@ -602,16 +748,8 @@ fn finish(
         )
     );
 
-    let printed = if collection.fetched > 0 {
-        shape.print(shell, Value::Array(collection.output))
-    } else {
-        Ok(())
-    };
     shell.note(&summary);
-    let resume = format!(
-        "Collect the rest later, at no cost, with `{}`.",
-        resume_command(shell, &run.id)
-    );
+    let resume = resume_hint(shell, &run.id);
     let failure = if run.status == RunStatus::Expired {
         // Nothing is left to collect, so no resume is offered.
         collection.stopped
@@ -644,7 +782,7 @@ fn finish(
 }
 
 /// The failure a failed task of the ledger stands for.
-fn failure_of(task: &TaskRecord) -> Failure {
+pub fn failure_of(task: &TaskRecord) -> Failure {
     let message = task
         .message
         .clone()

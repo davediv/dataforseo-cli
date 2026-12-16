@@ -10,6 +10,7 @@
 //! with the code of the failure's class ([`exit`]). The binary calls
 //! [`run_process`], which is `run` for a process of its own.
 
+mod bulk;
 pub mod cli;
 pub mod commands;
 mod config;

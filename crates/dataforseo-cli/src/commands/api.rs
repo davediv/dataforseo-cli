@@ -17,20 +17,27 @@
 //! returns at once; with `--wait` it runs the whole Standard workflow (see
 //! [`crate::workflow`]): it records the run, waits for the tasks within the wait limit, and
 //! prints their results as a Live call prints its own.
+//!
+//! `--input` runs many tasks, one JSON object per line (see [`crate::bulk`]): batched
+//! through the workflow on a task-post endpoint, as parallel Live requests on any other.
 
 use std::fs;
 use std::time::Instant;
 
-use clap::{Args, ValueEnum};
-use dataforseo_client::catalogue::{Catalogue, Endpoint, Kind};
-use dataforseo_client::{Method, Response, normalise_path, trimmed_path, untrimmed_path};
+use clap::{ArgGroup, Args, ValueEnum};
+use dataforseo_client::catalogue::{Catalogue, Endpoint, Kind, ParameterLocation};
+use dataforseo_client::{
+    Method, Response, bare_path, normalise_path, trimmed_path, untrimmed_path,
+};
 use serde_json::{Map, Value, json};
 
+use crate::bulk::{self, Line};
+use crate::config::MAX_CONCURRENCY;
 use crate::failure::Failure;
 use crate::request::Request;
 use crate::shape::{Shape, ShapeArgs};
 use crate::shell::Shell;
-use crate::workflow::{self, Plan};
+use crate::workflow::{self, Options, Plan, Tasks};
 use crate::{credentials, output, request, suggest};
 
 /// The flags of `dfs api`.
@@ -40,7 +47,9 @@ use crate::{credentials, output, request, suggest};
     dfs api appendix/user_data\n  \
     dfs api serp/google/organic/live/advanced --data @tasks.json\n  \
     dfs api serp/google/organic/live/advanced keyword=test --dry-run\n  \
-    dfs api serp/google/organic/task_post keyword=test location_code=2840 language_code=en --wait")]
+    dfs api serp/google/organic/task_post keyword=test location_code=2840 language_code=en --wait\n  \
+    dfs api serp/google/organic/task_post location_code=2840 language_code=en --input keywords.ndjson")]
+#[command(group(ArgGroup::new("queues").args(["wait", "input"]).multiple(true)))]
 pub struct ApiArgs {
     /// The endpoint's path as the API docs write it, without /v3/, such as
     /// serp/google/organic/live/advanced
@@ -53,8 +62,22 @@ pub struct ApiArgs {
     pub parameters: Vec<String>,
 
     /// The whole request body as JSON, sent as it is: inline, @FILE, or - for stdin
-    #[arg(long, value_name = "JSON")]
+    #[arg(long, value_name = "JSON", conflicts_with = "input")]
     pub data: Option<String>,
+
+    /// Run many tasks: one per line of this file, or of stdin with -, each a JSON object of
+    /// its parameters over those given as NAME=VALUE. A repeated task is sent once. On a
+    /// task_post endpoint the tasks are posted 100 to a request and collected as --wait
+    /// does; on any other they are sent as parallel Live requests. Rows stream as NDJSON in
+    /// the order the tasks complete, each with its input under `input`
+    #[arg(long, value_name = "FILE")]
+    pub input: Option<String>,
+
+    /// With --input, how many requests to send at once, from 1 to 30. The concurrency
+    /// setting, 5 unless it is set, applies otherwise
+    #[arg(long, value_name = "N", requires = "input",
+          value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_CONCURRENCY)))]
+    pub concurrency: Option<u32>,
 
     /// Print the entire API response as it was sent, envelope included, instead of the
     /// result alone
@@ -86,15 +109,15 @@ pub struct ApiArgs {
     #[arg(long)]
     pub wait: bool,
 
-    /// With --wait, the most seconds to wait, counted from the start of the command. The
-    /// wait-limit setting, 100 unless it is set, applies otherwise
-    #[arg(long, value_name = "SECONDS", requires = "wait",
+    /// With --wait or --input, the most seconds to wait, counted from the start of the
+    /// command. The wait-limit setting, 100 unless it is set, applies otherwise
+    #[arg(long, value_name = "SECONDS", requires = "queues",
           value_parser = clap::value_parser!(u64).range(1..))]
     pub wait_limit: Option<u64>,
 
-    /// With --wait, which results to collect, such as regular or html. The advanced results
-    /// are collected unless this names others
-    #[arg(long, value_name = "NAME", requires = "wait")]
+    /// With --wait or --input, which results to collect, such as regular or html. The
+    /// advanced results are collected unless this names others
+    #[arg(long, value_name = "NAME", requires = "queues")]
     pub result: Option<String>,
 
     #[command(flatten)]
@@ -129,8 +152,9 @@ pub fn execute(args: ApiArgs, shell: &mut Shell) -> Result<(), Failure> {
     let (path, trimmed) = untrimmed_path(&args.path);
     let catalogue = Catalogue::embedded();
     let endpoint = catalogue.get(path);
-    let plan = args
-        .wait
+    let queued = endpoint.is_some_and(|endpoint| endpoint.kind() == Kind::TaskPost);
+    // `--input` on a task-post endpoint runs the workflow as `--wait` does.
+    let plan = (args.wait || (queued && args.input.is_some()))
         .then(|| Plan::new(catalogue, path, args.result.as_deref()))
         .transpose()?;
     if endpoint.is_none() {
@@ -146,16 +170,39 @@ pub fn execute(args: ApiArgs, shell: &mut Shell) -> Result<(), Failure> {
     if trimmed || (!args.full && endpoint.is_some_and(Endpoint::has_trimmed_response)) {
         request.path = trimmed_path(&request.path);
     }
+    let options = Options {
+        raw: args.raw,
+        full: args.full,
+        wait_limit: args.wait_limit,
+        concurrency: args.concurrency,
+    };
+    if let Some(source) = args.input.as_deref() {
+        let tasks = bulk_tasks(shell, endpoint, source, request.body.take())?;
+        if args.dry_run {
+            return bulk_dry_run(shell, &shape, &request, tasks, plan.is_some());
+        }
+        return match plan {
+            Some(plan) => workflow::run(shell, &shape, plan, tasks, options, started),
+            None => {
+                let live = bulk::Live {
+                    path: request.path,
+                    endpoint: endpoint
+                        .map_or_else(|| bare_path(path).to_owned(), |e| e.path().to_owned()),
+                    inputs: tasks.inputs,
+                    tasks: tasks.tasks,
+                    raw: args.raw,
+                    concurrency: args.concurrency,
+                };
+                bulk::live(shell, &shape, live, started)
+            }
+        };
+    }
     if args.dry_run {
         return dry_run(shell, &shape, &request);
     }
     if let Some(plan) = plan {
-        let options = workflow::Options {
-            raw: args.raw,
-            full: args.full,
-            wait_limit: args.wait_limit,
-        };
-        return workflow::run(shell, &shape, plan, request, options, started);
+        let tasks = Tasks::of_body(request.body)?;
+        return workflow::run(shell, &shape, plan, tasks, options, started);
     }
 
     let client = credentials::client(shell)?;
@@ -211,16 +258,112 @@ fn not_in_catalogue(catalogue: &Catalogue, path: &str) -> String {
 /// Prints the request `--dry-run` would have sent: its method, the path and full URL it
 /// goes to, and its body (`null` for a GET).
 fn dry_run(shell: &mut Shell, shape: &Shape, request: &Request) -> Result<(), Failure> {
+    let printed = planned(shell, request)?;
+    shape.print(shell, printed)
+}
+
+/// A request as `--dry-run` prints it.
+fn planned(shell: &Shell, request: &Request) -> Result<Value, Failure> {
     // The URL depends on the host and never on the credentials, which a dry run does not
     // need, and the client itself is never built.
     let url = shell.client("", "").url(&request.path)?;
-    let printed = json!({
+    Ok(json!({
         "method": request.method.as_str(),
         "path": normalise_path(&request.path),
         "url": url,
         "body": request.body,
-    });
-    shape.print(shell, printed)
+    }))
+}
+
+/// The tasks of a bulk run: each line of the input over the task the `name=value`
+/// parameters make (`base`, the body built from them), a repeated one left out with a note.
+///
+/// Everything is checked before anything is sent: the endpoint takes a POST body, each line
+/// is a JSON object, and on an endpoint in the catalogue each of its fields is a parameter
+/// of the body.
+fn bulk_tasks(
+    shell: &mut Shell,
+    endpoint: Option<&Endpoint>,
+    source: &str,
+    base: Option<Value>,
+) -> Result<Tasks, Failure> {
+    let base = match base {
+        Some(Value::Array(mut tasks)) => match tasks.pop() {
+            Some(Value::Object(task)) if tasks.is_empty() => task,
+            _ => Map::new(),
+        },
+        Some(_) => Map::new(),
+        None => {
+            return Err(Failure::usage(
+                "--input sends each line as a task in a POST body, and this endpoint is \
+                 sent as a GET request",
+            ));
+        }
+    };
+    let text = bulk::read(shell, source)?;
+    let lines = bulk::objects(&text)?;
+    if let Some(endpoint) = endpoint {
+        lines
+            .iter()
+            .try_for_each(|line| check_line(endpoint, line))?;
+    }
+    let (tasks, repeated) = bulk::tasks(&base, lines);
+    if tasks.is_empty() {
+        return Err(Failure::usage("the input holds no task"));
+    }
+    if repeated > 0 {
+        shell.note(&bulk::repeated_note(repeated));
+    }
+    Ok(Tasks {
+        inputs: tasks.iter().cloned().map(Value::Object).collect(),
+        tasks,
+        bulk: true,
+    })
+}
+
+/// Checks that each field of a line of the input is a parameter of the endpoint's body.
+fn check_line(endpoint: &Endpoint, line: &Line) -> Result<(), Failure> {
+    for name in line.task.keys() {
+        let in_body = endpoint
+            .parameter(name)
+            .is_some_and(|parameter| parameter.location == ParameterLocation::Body);
+        if !in_body {
+            let unknown = request::unknown_parameter(endpoint, name);
+            let failure = Failure::usage(format!(
+                "line {} of the input: {}",
+                line.number,
+                unknown.message()
+            ));
+            return Err(match unknown.hint() {
+                Some(hint) => failure.with_hint(hint),
+                None => failure,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Prints the requests a bulk run would send instead of sending them: one task post per
+/// batch on a task-post endpoint (`queued`), one Live request per task otherwise.
+fn bulk_dry_run(
+    shell: &mut Shell,
+    shape: &Shape,
+    request: &Request,
+    tasks: Tasks,
+    queued: bool,
+) -> Result<(), Failure> {
+    let size = if queued { bulk::POST_BATCH } else { 1 };
+    let mut planned_requests = Vec::new();
+    let mut tasks = tasks.tasks.into_iter().map(Value::Object).peekable();
+    while tasks.peek().is_some() {
+        let body = Value::Array(tasks.by_ref().take(size).collect());
+        let one = Request {
+            body: Some(body),
+            ..request.clone()
+        };
+        planned_requests.push(planned(shell, &one)?);
+    }
+    shape.print(shell, Value::Array(planned_requests))
 }
 
 /// The body `--data` gives: inline JSON, `@FILE` or `-` for stdin.

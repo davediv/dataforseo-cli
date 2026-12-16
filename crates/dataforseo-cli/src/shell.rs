@@ -320,14 +320,22 @@ impl Shell {
         builder.on_event(move |event| reporter.log(event))
     }
 
-    /// Runs a request, or anything else that waits on the network, to its end.
+    /// Runs a request, or anything else that waits on the network, to its end. See
+    /// [`block_on`].
     pub fn block_on<F: Future>(&self, future: F) -> Result<F::Output, Failure> {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|error| Failure::unexpected(format!("cannot start the runtime: {error}")))?;
-        Ok(runtime.block_on(future))
+        block_on(future)
     }
+}
+
+/// Runs a future that waits on the network to its end, on a runtime of its own. A command
+/// that writes to stdout while it waits, such as a bulk run that streams its rows, calls
+/// this with the shell inside the future.
+pub fn block_on<F: Future>(future: F) -> Result<F::Output, Failure> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| Failure::unexpected(format!("cannot start the runtime: {error}")))?;
+    Ok(runtime.block_on(future))
 }
 
 /// What became of a write to stdout. A reader that stopped listening

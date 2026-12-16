@@ -124,6 +124,7 @@ fn resume(shell: &mut Shell, args: ResumeArgs) -> Result<(), Failure> {
         raw: args.raw,
         full: args.full,
         wait_limit: args.wait_limit,
+        concurrency: None,
     };
     workflow::resume(shell, &shape, &ledger, run, options, started)
 }

@@ -1,0 +1,549 @@
+//! Bulk input: many tasks from one command, read from `--input <FILE|->`.
+//!
+//! For `dfs api`, each line of the input is one task: a JSON object of its parameters,
+//! merged over those given as `name=value` on the command line, so that the line's own value
+//! wins where both set a field. A blank line is skipped, and a task repeated in the input is
+//! sent once, with a note on stderr: DataForSEO limits duplicate tasks. Every line is read
+//! and checked before anything is sent.
+//!
+//! On a task-post endpoint the tasks are posted [`POST_BATCH`] to a request and collected
+//! through the Standard workflow ([`crate::workflow`]). On any other endpoint each task is
+//! one Live request, and several are sent at once ([`live`]).
+//!
+//! Either way the run is recorded in the ledger, and its rows stream to stdout as NDJSON in
+//! the order the tasks complete ([`Sink`]): each row is an item of a task's result, or the
+//! result itself when it has no items, with the task's input under [`INPUT_KEY`].
+
+use std::collections::HashSet;
+use std::fs;
+use std::time::Instant;
+
+use dataforseo_client::{Client, Response, Task};
+use serde_json::{Map, Value};
+use tokio::task::{JoinError, JoinSet};
+
+use crate::cli::Format;
+use crate::credentials;
+use crate::failure::Failure;
+use crate::ledger::{Ledger, NewRun, Run, RunStatus, TaskRecord, TaskStatus};
+use crate::output::{self, RowFormat, counted, items_in, summary_tail};
+use crate::shape::Shape;
+use crate::shell::{self, Shell};
+use crate::workflow;
+
+/// The most tasks one task post carries: the API's limit.
+pub const POST_BATCH: usize = 100;
+
+/// The key under which each row of a bulk run carries the input it belongs to.
+pub const INPUT_KEY: &str = "input";
+
+/// The key under which a row that is not an object is carried beside its input.
+const VALUE_KEY: &str = "value";
+
+/// The text of the input `--input` names: the file at this path, or stdin for `-`.
+pub fn read(shell: &mut Shell, source: &str) -> Result<String, Failure> {
+    if source == "-" {
+        return shell.read_stdin();
+    }
+    fs::read_to_string(source)
+        .map_err(|error| Failure::usage(format!("cannot read the input {source}: {error}")))
+}
+
+/// One line of the input: its number, counted from 1, and the task object it holds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Line {
+    pub number: usize,
+    pub task: Map<String, Value>,
+}
+
+/// The task objects of the input's lines, a blank line skipped. A line that is not a JSON
+/// object is a usage error that names it.
+pub fn objects(text: &str) -> Result<Vec<Line>, Failure> {
+    let mut lines = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        let number = index + 1;
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        match serde_json::from_str(line) {
+            Ok(Value::Object(task)) => lines.push(Line { number, task }),
+            Ok(_) => return Err(not_an_object(number, "it is JSON of another kind")),
+            Err(error) => return Err(not_an_object(number, &error.to_string())),
+        }
+    }
+    Ok(lines)
+}
+
+/// The failure for a line of the input that is not a JSON object.
+fn not_an_object(number: usize, reason: &str) -> Failure {
+    Failure::usage(format!(
+        "line {number} of the input is not a JSON object: {reason}"
+    ))
+    .with_hint(
+        "Give one task per line, as a JSON object of its parameters, such as \
+         {\"keyword\":\"rust cli\"}.",
+    )
+}
+
+/// The tasks of a bulk run: each line's object over `base`, in the order of the lines, and
+/// how many lines repeated a task already there, which are left out.
+pub fn tasks(base: &Map<String, Value>, lines: Vec<Line>) -> (Vec<Map<String, Value>>, usize) {
+    let mut seen = HashSet::new();
+    let mut tasks = Vec::with_capacity(lines.len());
+    let mut repeated = 0;
+    for line in lines {
+        let mut task = base.clone();
+        task.extend(line.task);
+        if seen.insert(canonical(&task)) {
+            tasks.push(task);
+        } else {
+            repeated += 1;
+        }
+    }
+    (tasks, repeated)
+}
+
+/// A task as JSON text with the keys of every object in order, so that two tasks that
+/// differ only in the order of their fields read the same.
+fn canonical(task: &Map<String, Value>) -> String {
+    fn sorted(value: &Value) -> Value {
+        match value {
+            Value::Object(fields) => {
+                let mut keys: Vec<&String> = fields.keys().collect();
+                keys.sort();
+                Value::Object(
+                    keys.into_iter()
+                        .map(|key| (key.clone(), sorted(&fields[key])))
+                        .collect(),
+                )
+            }
+            Value::Array(items) => Value::Array(items.iter().map(sorted).collect()),
+            other => other.clone(),
+        }
+    }
+    sorted(&Value::Object(task.clone())).to_string()
+}
+
+/// The note on stderr for the lines left out because they repeated a task.
+pub fn repeated_note(repeated: usize) -> String {
+    format!(
+        "left out {} of the input: each task is sent once",
+        counted(repeated, "repeated line")
+    )
+}
+
+/// Where a run's results go as its tasks complete.
+///
+/// A single call gathers every task's results and prints them at the end, in the order of
+/// the tasks, as one document. A bulk run prints each row as one line of NDJSON as soon as
+/// its task completes, the row carrying its input; with `--format` naming another format, it
+/// gathers the rows and prints them at the end in that format.
+pub struct Sink<'a> {
+    shell: &'a mut Shell,
+    shape: &'a Shape,
+    mode: Mode,
+    /// The first failure to print. The run goes on, since its tasks are paid for, and the
+    /// failure is reported once it is over.
+    unprinted: Option<Failure>,
+}
+
+/// How a [`Sink`] prints.
+enum Mode {
+    /// Each task's output kept with its position, and all of it printed at the end, in that
+    /// order, as one document.
+    Whole(Vec<(usize, Vec<Value>)>),
+    /// Each row printed as one line of NDJSON as soon as it comes.
+    Streamed,
+    /// Each row kept, and every row printed at the end in the format `--format` names.
+    Gathered(Vec<Value>),
+}
+
+impl<'a> Sink<'a> {
+    /// The sink of a run: rows for a bulk run, the whole document otherwise.
+    pub fn of_run(shell: &'a mut Shell, shape: &'a Shape, bulk: bool) -> Self {
+        let mode = if !bulk {
+            Mode::Whole(Vec::new())
+        } else if matches!(shell.options().format, None | Some(Format::Ndjson)) {
+            Mode::Streamed
+        } else {
+            Mode::Gathered(Vec::new())
+        };
+        Self {
+            shell,
+            shape,
+            mode,
+            unprinted: None,
+        }
+    }
+
+    /// Takes the results of a task: `position` orders them in a single call's document, and
+    /// each row of a bulk run carries `input`.
+    pub fn task(&mut self, position: usize, input: Option<&Value>, results: Vec<Value>) {
+        if let Mode::Whole(outputs) = &mut self.mode {
+            outputs.push((position, results));
+            return;
+        }
+        for row in output::rows(Value::Array(results)) {
+            let row = match input {
+                Some(input) => with_input(input, row),
+                None => row,
+            };
+            match self.shape.apply_row(row) {
+                Ok(values) => values.into_iter().for_each(|value| self.emit(value)),
+                Err(failure) => self.fail(failure),
+            }
+        }
+    }
+
+    /// Takes a task's whole response, as `--raw` prints it: one line of a bulk run.
+    pub fn raw(&mut self, position: usize, response: Value) {
+        if let Mode::Whole(outputs) = &mut self.mode {
+            outputs.push((position, vec![response]));
+            return;
+        }
+        match self.shape.apply_row(response) {
+            Ok(values) => values.into_iter().for_each(|value| self.emit(value)),
+            Err(failure) => self.fail(failure),
+        }
+    }
+
+    /// Prints one value of a bulk run, or keeps it to print at the end.
+    fn emit(&mut self, value: Value) {
+        if self.unprinted.is_some() {
+            return;
+        }
+        match &mut self.mode {
+            Mode::Streamed => {
+                if let Err(failure) = self.shell.write_data(&format!("{value}\n")) {
+                    self.fail(failure);
+                }
+            }
+            Mode::Gathered(rows) => rows.push(value),
+            // `task` and `raw` keep a single call's output whole, by position.
+            Mode::Whole(_) => {}
+        }
+    }
+
+    /// Keeps the first failure to print, and stops printing.
+    fn fail(&mut self, failure: Failure) {
+        self.unprinted.get_or_insert(failure);
+    }
+
+    /// Prints what is left to print, and returns the first failure to print, if any.
+    pub fn finish(self) -> Result<(), Failure> {
+        if let Some(failure) = self.unprinted {
+            return Err(failure);
+        }
+        match self.mode {
+            Mode::Streamed => Ok(()),
+            Mode::Whole(mut outputs) => {
+                if outputs.is_empty() {
+                    return Ok(());
+                }
+                outputs.sort_by_key(|(position, _)| *position);
+                let whole = outputs.into_iter().flat_map(|(_, output)| output).collect();
+                self.shape.print(self.shell, Value::Array(whole))
+            }
+            Mode::Gathered(rows) => match RowFormat::of(self.shell.options().format) {
+                Some(format) => output::print_rows(self.shell, format, rows, self.shape.columns()),
+                None => output::json(self.shell, &Value::Array(rows)),
+            },
+        }
+    }
+}
+
+/// A row with the input it belongs to under [`INPUT_KEY`], first. A row that is not an
+/// object goes under [`VALUE_KEY`] beside it.
+fn with_input(input: &Value, row: Value) -> Value {
+    let mut fields = Map::new();
+    fields.insert(INPUT_KEY.to_owned(), input.clone());
+    match row {
+        Value::Object(row) => {
+            for (key, value) in row {
+                // The input is the CLI's: a field of the same name in the row stays out.
+                fields.entry(key).or_insert(value);
+            }
+        }
+        other => {
+            fields.insert(VALUE_KEY.to_owned(), other);
+        }
+    }
+    Value::Object(fields)
+}
+
+/// What a request spawned onto the runtime gave. A panic inside it goes on unwinding here,
+/// where the command reports it.
+pub fn finished<T>(joined: Result<T, JoinError>) -> T {
+    joined.unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
+}
+
+/// A bulk run on an endpoint that answers at once: each task is one Live request.
+#[derive(Debug)]
+pub struct Live {
+    /// The path each request goes to: the endpoint's, trimmed unless `--full` is given.
+    pub path: String,
+    /// The endpoint as the ledger records it.
+    pub endpoint: String,
+    /// Each input as the ledger records it.
+    pub inputs: Vec<Value>,
+    /// The task each input is sent as, in the same order.
+    pub tasks: Vec<Map<String, Value>>,
+    /// Print each request's whole response instead of its results.
+    pub raw: bool,
+    /// How many requests `--concurrency` sends at once.
+    pub concurrency: Option<u32>,
+}
+
+/// Sends a bulk run's tasks as Live requests, as many at once as the concurrency allows,
+/// records the run in the ledger, and prints each task's rows as its answer comes.
+///
+/// A request that fails as a whole, such as one the network loses, stops the run: no request
+/// is sent after it, those already sent are still printed, and the run ends in its failure.
+/// Tasks the API failed end it in a failure of their own (exit 4) or a partial failure
+/// (exit 5).
+pub fn live(shell: &mut Shell, shape: &Shape, live: Live, started: Instant) -> Result<(), Failure> {
+    let (settings, credentials) = workflow::settings(shell, None, live.concurrency)?;
+    let sandbox = shell.options().sandbox;
+    let client = credentials::connect(shell, credentials, sandbox)?;
+    let ledger = shell.ledger()?;
+    let mut run = ledger.create(NewRun {
+        endpoint: live.endpoint,
+        results: String::new(),
+        sandbox,
+        inputs: live.inputs,
+        tag: None,
+        bulk: true,
+    })?;
+    shell.note(&format!(
+        "run {}: sending {} to {}, {} at a time",
+        run.id,
+        counted(live.tasks.len(), "task"),
+        run.endpoint,
+        settings.concurrency
+    ));
+
+    let sender = Sender {
+        client: &client,
+        ledger: &ledger,
+        path: &live.path,
+        raw: live.raw,
+        concurrency: settings.concurrency,
+    };
+    let mut sink = Sink::of_run(shell, shape, true);
+    let sent = shell::block_on(sender.send(&mut run, live.tasks, &mut sink))??;
+    let printed = sink.finish();
+    conclude(shell, &ledger, run, sent, printed, started)
+}
+
+/// Sends the Live requests of a bulk run.
+struct Sender<'a> {
+    client: &'a Client,
+    ledger: &'a Ledger,
+    path: &'a str,
+    raw: bool,
+    concurrency: usize,
+}
+
+/// What sending a bulk run's tasks gave.
+#[derive(Default)]
+struct Sent {
+    /// The rows the answers held.
+    items: usize,
+    /// Whether an answer reported a cost: a trimmed one reports none.
+    costed: bool,
+    /// The failure of a whole request, such as a network failure, which stopped the run.
+    stopped: Option<Failure>,
+}
+
+impl Sender<'_> {
+    /// Sends each task as one request, keeping as many in flight as the concurrency allows
+    /// until every task is sent or a request fails as a whole. Each answer is recorded in
+    /// the run and its rows handed to `sink` as it comes.
+    async fn send(
+        &self,
+        run: &mut Run,
+        tasks: Vec<Map<String, Value>>,
+        sink: &mut Sink<'_>,
+    ) -> Result<Sent, Failure> {
+        let mut sent = Sent::default();
+        let mut waiting = tasks.into_iter().enumerate();
+        let mut sending = JoinSet::new();
+        loop {
+            while sent.stopped.is_none() && sending.len() < self.concurrency {
+                let Some((input, task)) = waiting.next() else {
+                    break;
+                };
+                let client = self.client.clone();
+                let path = self.path.to_owned();
+                sending.spawn(async move {
+                    let body = Value::Array(vec![Value::Object(task)]);
+                    (input, client.post(&path, &body).await)
+                });
+            }
+            let Some(joined) = sending.join_next().await else {
+                break;
+            };
+            let (input, answer) = finished(joined);
+            let response = match answer {
+                Ok(response) => response,
+                Err(error) => {
+                    sent.stopped.get_or_insert_with(|| Failure::from(&error));
+                    continue;
+                }
+            };
+            sent.items += items_in(&response);
+            if let Some(cost) = response.total_cost() {
+                sent.costed = true;
+                run.cost += cost;
+            }
+            run.tasks.push(record_of(input, &response));
+            if self.raw {
+                sink.raw(input, response.into_raw());
+            } else {
+                sink.task(input, run.inputs.get(input), output::results(response));
+            }
+            self.ledger.save(run)?;
+        }
+        Ok(sent)
+    }
+}
+
+/// The ledger's record of the one task of a Live request's answer.
+fn record_of(input: usize, response: &Response) -> TaskRecord {
+    let task = response.tasks().first();
+    let mut record = TaskRecord::queued(task.and_then(Task::id).unwrap_or_default(), [input]);
+    record.status = TaskStatus::Collected;
+    if let Some(task) = task {
+        record.status_code = task.status_code();
+        record.cost = task.cost();
+        if let Some(error) = task.error() {
+            record.status = TaskStatus::Failed;
+            record.message = Some(error.message().to_owned());
+        }
+    }
+    record
+}
+
+/// Records where a bulk run of Live requests ended, and prints its summary and the failure
+/// it ended in, if any. A run stopped before every input was sent stays posting.
+fn conclude(
+    shell: &Shell,
+    ledger: &Ledger,
+    mut run: Run,
+    sent: Sent,
+    printed: Result<(), Failure>,
+    started: Instant,
+) -> Result<(), Failure> {
+    let total = run.inputs.len();
+    let unsent = run.unposted_inputs().len();
+    run.status = if unsent == 0 {
+        RunStatus::Complete
+    } else {
+        RunStatus::Posting
+    };
+    ledger.save(&mut run)?;
+    let failed: Vec<&TaskRecord> = run
+        .tasks
+        .iter()
+        .filter(|task| task.status == TaskStatus::Failed)
+        .collect();
+    shell.note(&format!(
+        "run {} · {} of {} sent{}",
+        run.id,
+        total - unsent,
+        counted(total, "task"),
+        summary_tail(
+            failed.len(),
+            sent.items,
+            sent.costed.then_some(run.cost),
+            started.elapsed()
+        )
+    ));
+    let failure = sent.stopped.or_else(|| {
+        failed
+            .first()
+            .map(|first| workflow::failure_of(first).of_tasks(failed.len(), run.tasks.len()))
+    });
+    output::conclude(shell, failure, printed)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn object(value: Value) -> Map<String, Value> {
+        match value {
+            Value::Object(fields) => fields,
+            other => panic!("{other} is not an object"),
+        }
+    }
+
+    #[test]
+    fn each_line_is_one_task_object_and_blank_lines_are_skipped() {
+        let lines = objects("{\"keyword\":\"a\"}\n\n  {\"keyword\":\"b\"}\r\n").unwrap();
+        assert_eq!(
+            lines,
+            [
+                Line {
+                    number: 1,
+                    task: object(json!({"keyword": "a"}))
+                },
+                Line {
+                    number: 3,
+                    task: object(json!({"keyword": "b"}))
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_line_that_is_not_an_object_is_named_by_its_number() {
+        for text in [
+            "{\"keyword\":\"a\"}\n[1]\n",
+            "{\"keyword\":\"a\"}\nkeyword=b\n",
+        ] {
+            let failure = objects(text).unwrap_err();
+            assert_eq!(failure.exit_code(), 2);
+            assert!(failure.message().starts_with("line 2 "), "{failure}");
+        }
+    }
+
+    #[test]
+    fn a_line_wins_over_the_base_and_a_repeated_task_is_left_out() {
+        let base = object(json!({"location_code": 2840, "language_code": "en"}));
+        let lines = objects(
+            "{\"keyword\":\"a\"}\n{\"keyword\":\"b\",\"language_code\":\"de\"}\n\
+             {\"keyword\":\"a\"}\n{\"language_code\":\"de\",\"keyword\":\"b\"}\n",
+        )
+        .unwrap();
+
+        let (tasks, repeated) = tasks(&base, lines);
+
+        assert_eq!(repeated, 2);
+        assert_eq!(
+            tasks,
+            [
+                object(json!({"location_code": 2840, "language_code": "en", "keyword": "a"})),
+                object(json!({"location_code": 2840, "language_code": "de", "keyword": "b"})),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_row_carries_its_input_first() {
+        let input = json!({"keyword": "a"});
+        assert_eq!(
+            with_input(&input, json!({"rank": 1, "input": "theirs"})),
+            json!({"input": {"keyword": "a"}, "rank": 1})
+        );
+        assert_eq!(
+            with_input(&input, json!(5)),
+            json!({"input": {"keyword": "a"}, "value": 5})
+        );
+        let row = with_input(&input, json!({"rank": 1}));
+        assert_eq!(row.as_object().unwrap().keys().next().unwrap(), INPUT_KEY);
+    }
+}

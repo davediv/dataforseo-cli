@@ -68,6 +68,27 @@ impl Shape {
         }
     }
 
+    /// The values to print for one row of a bulk run: the row itself or its selected
+    /// fields, then the outputs of the filter. Unlike [`Shape::apply`], the row is never
+    /// split into the items it may hold.
+    pub fn apply_row(&self, row: Value) -> Result<Vec<Value>, Failure> {
+        let row = if self.fields.is_empty() {
+            row
+        } else {
+            select_row(&row, &self.fields)
+        };
+        match &self.jq {
+            Some(jq) => jq.run(row),
+            None => Ok(vec![row]),
+        }
+    }
+
+    /// The columns of the rows [`Shape::apply_row`] gives, when they are fixed: the fields
+    /// `--fields` keeps, in the order given, unless a filter reshapes them.
+    pub fn columns(&self) -> Option<&[String]> {
+        (self.jq.is_none() && !self.fields.is_empty()).then_some(self.fields.as_slice())
+    }
+
     /// Prints `value` cut down, in the format `--format` names.
     ///
     /// JSON prints what [`Shape::apply`] gives, one value after another. The row formats
@@ -98,19 +119,22 @@ impl Shape {
 fn select(value: Value, fields: &[String]) -> Vec<Value> {
     output::rows(value)
         .iter()
-        .map(|row| {
-            let kept: Map<String, Value> = fields
-                .iter()
-                .map(|field| {
-                    (
-                        field.clone(),
-                        lookup(row, field).cloned().unwrap_or_default(),
-                    )
-                })
-                .collect();
-            Value::Object(kept)
-        })
+        .map(|row| select_row(row, fields))
         .collect()
+}
+
+/// One row with only `fields` kept, each under its dotted path, in the order given.
+fn select_row(row: &Value, fields: &[String]) -> Value {
+    let kept: Map<String, Value> = fields
+        .iter()
+        .map(|field| {
+            (
+                field.clone(),
+                lookup(row, field).cloned().unwrap_or_default(),
+            )
+        })
+        .collect();
+    Value::Object(kept)
 }
 
 /// The value at a dotted path: object keys, and array indices as numbers.

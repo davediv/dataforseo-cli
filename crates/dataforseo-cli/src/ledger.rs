@@ -65,6 +65,8 @@ pub struct NewRun {
     pub inputs: Vec<Value>,
     /// The tag of the run's tasks; the run id when `None` or empty.
     pub tag: Option<String>,
+    /// Whether the run reads its inputs from `--input`. See [`Run::bulk`].
+    pub bulk: bool,
 }
 
 /// One run as the ledger records it.
@@ -89,6 +91,10 @@ pub struct Run {
     /// The tag every task of the run carries: the run id, unless the caller set another.
     #[serde(default)]
     pub tag: String,
+    /// Whether the run read its inputs from `--input`: its rows stream as NDJSON, each with
+    /// the input it belongs to, and a resume prints them the same way.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bulk: bool,
     /// Where the run is.
     pub status: RunStatus,
     /// What the run has spent so far, in USD: the sum of the costs the API reported.
@@ -259,6 +265,7 @@ impl Ledger {
             endpoint: new.endpoint,
             results: new.results,
             sandbox: new.sandbox,
+            bulk: new.bulk,
             status: RunStatus::Posting,
             cost: 0.0,
             started_at,
@@ -744,6 +751,7 @@ mod tests {
             results: String::new(),
             sandbox: false,
             tag: "r".to_owned(),
+            bulk: false,
             status: RunStatus::StoppedAtCostCap,
             cost: 0.0,
             started_at: 0,

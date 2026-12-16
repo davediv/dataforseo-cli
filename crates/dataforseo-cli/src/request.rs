@@ -130,7 +130,7 @@ fn placed(
 
 /// The failure for a name that is not one of the endpoint's parameters, with the nearest
 /// names that are.
-fn unknown_parameter(endpoint: &Endpoint, name: &str) -> Failure {
+pub fn unknown_parameter(endpoint: &Endpoint, name: &str) -> Failure {
     let failure = Failure::usage(format!("{} has no parameter {name}", endpoint.path()));
     let names = endpoint
         .parameters()
