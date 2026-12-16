@@ -32,7 +32,7 @@ use dataforseo_client::{
 use serde_json::{Map, Value, json};
 
 use crate::bulk::{self, Line};
-use crate::config::MAX_CONCURRENCY;
+use crate::config::{MAX_CONCURRENCY, parse_max_cost};
 use crate::failure::Failure;
 use crate::request::Request;
 use crate::shape::{Shape, ShapeArgs};
@@ -78,6 +78,13 @@ pub struct ApiArgs {
     #[arg(long, value_name = "N", requires = "input",
           value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_CONCURRENCY)))]
     pub concurrency: Option<u32>,
+
+    /// The most the run may cost, in USD. Once the cost the API reported reaches it, no
+    /// further request is sent: the run stops with exit 7, and `dfs runs resume` goes on
+    /// with a higher cap. The first request always goes. The cost-cap setting, 1 unless it
+    /// is set, applies otherwise
+    #[arg(long, value_name = "USD", value_parser = parse_max_cost)]
+    pub max_cost: Option<f64>,
 
     /// Print the entire API response as it was sent, envelope included, instead of the
     /// result alone
@@ -168,7 +175,16 @@ pub fn execute(args: ApiArgs, shell: &mut Shell) -> Result<(), Failure> {
         .transpose()?;
     let method = args.method.map(Method::from);
     let mut request = request::build(endpoint, path, &args.parameters, body, method)?;
-    if trimmed || (!args.full && endpoint.is_some_and(Endpoint::has_trimmed_response)) {
+    // A Live fan-out asks for the complete response: the trimmed one reports no cost, and
+    // the cost cap counts the cost each response reports.
+    let fan_out = args.input.is_some() && plan.is_none();
+    if fan_out && trimmed {
+        shell.warn(
+            "trimmed responses report no cost, so the cost cap cannot stop this run: leave \
+             .ai off the path for the cap to apply",
+        );
+    }
+    if trimmed || (!args.full && !fan_out && endpoint.is_some_and(Endpoint::has_trimmed_response)) {
         request.path = trimmed_path(&request.path);
     }
     let options = Options {
@@ -176,6 +192,7 @@ pub fn execute(args: ApiArgs, shell: &mut Shell) -> Result<(), Failure> {
         full: args.full,
         wait_limit: args.wait_limit,
         concurrency: args.concurrency,
+        max_cost: args.max_cost,
     };
     if let Some(source) = args.input.as_deref() {
         let tasks = bulk_tasks(shell, endpoint, source, request.body.take())?;
@@ -193,6 +210,7 @@ pub fn execute(args: ApiArgs, shell: &mut Shell) -> Result<(), Failure> {
                     tasks: tasks.tasks,
                     raw: args.raw,
                     concurrency: args.concurrency,
+                    max_cost: args.max_cost,
                     retry_lost: live,
                 };
                 bulk::live(shell, &shape, live, started)

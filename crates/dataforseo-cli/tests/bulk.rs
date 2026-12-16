@@ -490,15 +490,16 @@ fn staggered(keyword: &str) -> Duration {
 fn rows_come_in_the_order_the_tasks_complete() {
     let (server, _) = live_server(staggered);
 
+    // The run's first request goes alone (see the cost cap), and the next three at once.
     let ran = Dfs::signed_in_at(&server)
-        .stdin("{\"keyword\":\"slow\"}\n{\"keyword\":\"middle\"}\n{\"keyword\":\"quick\"}\n")
+        .stdin(&lines_of(&["first", "slow", "middle", "quick"]))
         .run(&["api", LIVE, "--input", "-"]);
 
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     let rows = ndjson(&ran.stdout);
-    assert_eq!(input_keywords(&rows), ["quick", "middle", "slow"]);
+    assert_eq!(input_keywords(&rows), ["first", "quick", "middle", "slow"]);
     assert_eq!(
-        rows[0],
+        rows[1],
         json!({"input": {"keyword": "quick"}, "type": "organic", "rank_absolute": 1})
     );
 }

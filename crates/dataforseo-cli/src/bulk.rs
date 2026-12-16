@@ -14,6 +14,10 @@
 //! the order the tasks complete ([`Sink`]): each row is an item of a task's result, or the
 //! result itself when it has no items, with the task's input under [`INPUT_KEY`].
 //!
+//! A bulk run is held to its cost cap (see [`crate::workflow`] and [`Sender::has_room`]):
+//! once the cost the API reported reaches it, no further request is sent, and the command
+//! exits 7 with the run id and the command that sends the rest.
+//!
 //! Nothing paid for is lost when some tasks fail: the rows of the others are printed as
 //! usual, each failed task is one line on stderr with its input, API code and message, and
 //! the command exits 5. When every task fails it exits with the code of that failure.
@@ -22,6 +26,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::time::Instant;
 
+use dataforseo_client::catalogue::{Catalogue, Kind};
 use dataforseo_client::{Client, Method, Response, Task};
 use serde_json::{Map, Value};
 use tokio::task::{JoinError, JoinSet};
@@ -32,7 +37,8 @@ use crate::ledger::{Ledger, NewRun, Run, RunStatus, TaskRecord, TaskStatus};
 use crate::output::{self, RowFormat, counted, items_in, summary_tail};
 use crate::shape::Shape;
 use crate::shell::{self, Shell};
-use crate::{credentials, lost, workflow};
+use crate::workflow::{self, Options};
+use crate::{credentials, lost};
 
 /// The most tasks one task post carries: the API's limit.
 pub const POST_BATCH: usize = 100;
@@ -284,7 +290,8 @@ pub fn finished<T>(joined: Result<T, JoinError>) -> T {
 /// A bulk run on an endpoint that answers at once: each task is one Live request.
 #[derive(Debug)]
 pub struct Live {
-    /// The path each request goes to: the endpoint's, trimmed unless `--full` is given.
+    /// The path each request goes to: the endpoint's. It asks for the complete response,
+    /// whose cost the cost cap counts, unless the path asks for the trimmed one itself.
     pub path: String,
     /// The endpoint as the ledger records it.
     pub endpoint: String,
@@ -296,24 +303,36 @@ pub struct Live {
     pub raw: bool,
     /// How many requests `--concurrency` sends at once.
     pub concurrency: Option<u32>,
+    /// The cost cap `--max-cost` gives, in USD.
+    pub max_cost: Option<f64>,
     /// Send a request whose reply was lost once more: a Live call leaves nothing behind on
     /// the API's side (see [`crate::lost`]).
     pub retry_lost: bool,
 }
 
-/// Sends a bulk run's tasks as Live requests, as many at once as the concurrency allows,
-/// records the run in the ledger, and prints each task's rows as its answer comes.
+/// Sends a bulk run's tasks as Live requests, as many at once as the concurrency and the
+/// cost cap allow (see [`Sender::send`]), records the run in the ledger, and prints each
+/// task's rows as its answer comes.
 ///
 /// A request that fails as a whole, such as one the network loses, stops the run: no request
 /// is sent after it, those already sent are still printed, and the run ends in its failure.
 /// Each task the API failed is reported on stderr with its input, and ends the run in a
 /// failure of its own when every task failed (exit 4), a partial failure otherwise (exit 5).
+/// A run the cost cap stops ends in exit 7, and `dfs runs resume` sends the rest
+/// ([`resume`]).
 pub fn live(shell: &mut Shell, shape: &Shape, live: Live, started: Instant) -> Result<(), Failure> {
-    let (settings, credentials) = workflow::settings(shell, None, live.concurrency)?;
+    let options = Options {
+        raw: live.raw,
+        full: false,
+        wait_limit: None,
+        concurrency: live.concurrency,
+        max_cost: live.max_cost,
+    };
+    let (settings, credentials) = workflow::settings(shell, &options)?;
     let sandbox = shell.options().sandbox;
     let client = credentials::connect(shell, credentials, sandbox)?;
     let ledger = shell.ledger()?;
-    let mut run = ledger.create(NewRun {
+    let run = ledger.create(NewRun {
         endpoint: live.endpoint,
         results: String::new(),
         sandbox,
@@ -328,19 +347,63 @@ pub fn live(shell: &mut Shell, shape: &Shape, live: Live, started: Instant) -> R
         run.endpoint,
         settings.concurrency
     ));
-
     let sender = Sender {
         client: &client,
         ledger: &ledger,
         path: &live.path,
         raw: live.raw,
         concurrency: settings.concurrency,
+        cost_cap: settings.cost_cap,
         retry_lost: live.retry_lost,
     };
-    let mut sink = Sink::of_run(shell, shape, true);
-    let sent = shell::block_on(sender.send(&mut run, live.tasks, &mut sink))??;
-    let printed = sink.finish();
-    conclude(shell, &ledger, run, sent, printed, started)
+    let work = live.tasks.into_iter().enumerate().collect();
+    sender.run(shell, shape, run, work, started)
+}
+
+/// Goes on with a bulk run of Live requests that its cost cap stopped: sends the inputs it
+/// never sent, under the cap in force now, and prints their rows. The rows of the inputs
+/// sent before are not printed again: a Live call keeps no results to fetch.
+pub fn resume(
+    shell: &mut Shell,
+    shape: &Shape,
+    ledger: &Ledger,
+    run: Run,
+    options: &Options,
+    started: Instant,
+) -> Result<(), Failure> {
+    let (settings, credentials) = workflow::settings(shell, options)?;
+    let client = credentials::connect(shell, credentials, run.sandbox)?;
+    let mut work = Vec::new();
+    for input in run.unposted_inputs() {
+        let Some(Value::Object(task)) = run.inputs.get(input) else {
+            return Err(Failure::unexpected(format!(
+                "run {} records an input that is not a task object",
+                run.id
+            )));
+        };
+        work.push((input, task.clone()));
+    }
+    shell.note(&format!(
+        "run {}: sending the {} it never sent to {}, under a cost cap of {} USD; the rows of \
+         those sent before are not kept, as a Live call keeps no results",
+        run.id,
+        counted(work.len(), "input"),
+        run.endpoint,
+        output::cost(settings.cost_cap)
+    ));
+    let path = run.endpoint.clone();
+    let sender = Sender {
+        client: &client,
+        ledger,
+        path: &path,
+        raw: options.raw,
+        concurrency: settings.concurrency,
+        cost_cap: settings.cost_cap,
+        retry_lost: Catalogue::embedded()
+            .get(&run.endpoint)
+            .is_some_and(|endpoint| endpoint.kind() == Kind::Live),
+    };
+    sender.run(shell, shape, run, work, started)
 }
 
 /// Sends the Live requests of a bulk run.
@@ -350,6 +413,8 @@ struct Sender<'a> {
     path: &'a str,
     raw: bool,
     concurrency: usize,
+    /// The run's cost cap, in USD.
+    cost_cap: f64,
     retry_lost: bool,
 }
 
@@ -362,23 +427,56 @@ struct Sent {
     costed: bool,
     /// The failure of a whole request, such as a network failure, which stopped the run.
     stopped: Option<Failure>,
+    /// Whether the cost cap stopped the run before every task was sent.
+    capped: bool,
 }
 
 impl Sender<'_> {
-    /// Sends each task as one request, keeping as many in flight as the concurrency allows
-    /// until every task is sent or a request fails as a whole. Each answer is recorded in
-    /// the run and its rows handed to `sink` as it comes.
+    /// Sends `work`, each task with the input it covers, prints the rows, and concludes the
+    /// run.
+    fn run(
+        &self,
+        shell: &mut Shell,
+        shape: &Shape,
+        mut run: Run,
+        work: Vec<(usize, Map<String, Value>)>,
+        started: Instant,
+    ) -> Result<(), Failure> {
+        let mut sink = Sink::of_run(shell, shape, true);
+        let sent = shell::block_on(self.send(&mut run, work, &mut sink))??;
+        let printed = sink.finish();
+        conclude(
+            shell,
+            self.ledger,
+            run,
+            sent,
+            printed,
+            self.cost_cap,
+            started,
+        )
+    }
+
+    /// Sends each task as one request, keeping as many in flight as the concurrency and the
+    /// cost cap allow ([`Sender::has_room`]), until every task is sent, a request fails as
+    /// a whole, or the cap is reached. Each answer is recorded in the run and its rows handed
+    /// to `sink` as it comes.
     async fn send(
         &self,
         run: &mut Run,
-        tasks: Vec<Map<String, Value>>,
+        work: Vec<(usize, Map<String, Value>)>,
         sink: &mut Sink<'_>,
     ) -> Result<Sent, Failure> {
         let mut sent = Sent::default();
-        let mut waiting = tasks.into_iter().enumerate();
+        let mut waiting = work.into_iter().peekable();
         let mut sending = JoinSet::new();
+        // The largest cost one answer reported: what each request in flight may cost.
+        let mut largest = None;
         loop {
-            while sent.stopped.is_none() && sending.len() < self.concurrency {
+            while sent.stopped.is_none()
+                && sending.len() < self.concurrency
+                && waiting.peek().is_some()
+                && self.has_room(run, sending.len(), largest)
+            {
                 let Some((input, task)) = waiting.next() else {
                     break;
                 };
@@ -407,10 +505,12 @@ impl Sender<'_> {
                 }
             };
             sent.items += items_in(&response);
-            if let Some(cost) = response.total_cost() {
+            let cost = response.total_cost();
+            if let Some(cost) = cost {
                 sent.costed = true;
                 run.cost += cost;
             }
+            largest = Some(cost.unwrap_or_default().max(largest.unwrap_or_default()));
             run.tasks.push(record_of(input, &response));
             if self.raw {
                 sink.raw(input, response.into_raw());
@@ -419,7 +519,23 @@ impl Sender<'_> {
             }
             self.ledger.save(run)?;
         }
+        sent.capped = sent.stopped.is_none() && waiting.peek().is_some();
         Ok(sent)
+    }
+
+    /// Whether one more request may go, with `in_flight` requests not answered yet, so that
+    /// the run passes its cost cap by at most one request's cost. The run's first request
+    /// always goes, alone. After that a request goes while the run's cost, with each request
+    /// in flight counted at the `largest` cost an answer reported, stays below the cap; until
+    /// an answer has reported one, a request goes only when none is in flight.
+    fn has_room(&self, run: &Run, in_flight: usize, largest: Option<f64>) -> bool {
+        if run.tasks.is_empty() && in_flight == 0 {
+            return true;
+        }
+        match largest {
+            None => in_flight == 0 && run.cost < self.cost_cap,
+            Some(largest) => run.cost + largest * (in_flight as f64) < self.cost_cap,
+        }
     }
 }
 
@@ -440,19 +556,24 @@ fn record_of(input: usize, response: &Response) -> TaskRecord {
 }
 
 /// Records where a bulk run of Live requests ended, and prints its summary and the failure
-/// it ended in, if any. A run stopped before every input was sent stays posting.
+/// it ended in, if any. A run the cost cap stopped is [`RunStatus::StoppedAtCostCap`], to be
+/// resumed under a higher cap; one a failure stopped before every input was sent stays
+/// posting.
 fn conclude(
     shell: &Shell,
     ledger: &Ledger,
     mut run: Run,
     sent: Sent,
     printed: Result<(), Failure>,
+    cost_cap: f64,
     started: Instant,
 ) -> Result<(), Failure> {
     let total = run.inputs.len();
     let unsent = run.unposted_inputs().len();
     run.status = if unsent == 0 {
         RunStatus::Complete
+    } else if sent.capped {
+        RunStatus::StoppedAtCostCap
     } else {
         RunStatus::Posting
     };
@@ -475,11 +596,17 @@ fn conclude(
             started.elapsed()
         )
     ));
-    let failure = sent.stopped.or_else(|| {
-        failed
-            .first()
-            .map(|first| workflow::failure_of(first).of_tasks(failed.len(), run.tasks.len()))
-    });
+    let failure = sent
+        .stopped
+        .or_else(|| {
+            (run.status == RunStatus::StoppedAtCostCap)
+                .then(|| workflow::cost_cap_failure(shell, &run, cost_cap))
+        })
+        .or_else(|| {
+            failed
+                .first()
+                .map(|first| workflow::failure_of(first).of_tasks(failed.len(), run.tasks.len()))
+        });
     output::conclude(shell, failure, printed)
 }
 

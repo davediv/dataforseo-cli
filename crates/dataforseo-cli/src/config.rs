@@ -28,6 +28,15 @@ pub const DEFAULT_PROFILE: &str = "default";
 /// The most a run may spend, in USD, unless the config file sets another cap.
 pub const DEFAULT_COST_CAP: f64 = 1.0;
 
+/// A cost cap as `--max-cost` takes it: a number of USD, 0 or more. A cap of 0 lets the
+/// run's first request go, and no other.
+pub fn parse_max_cost(text: &str) -> Result<f64, String> {
+    match text.trim().parse::<f64>() {
+        Ok(usd) if usd.is_finite() && usd >= 0.0 => Ok(usd),
+        _ => Err("expected a number of USD, 0 or more, such as 2.5".to_owned()),
+    }
+}
+
 /// The longest a command waits for queued tasks, in seconds, unless the config file sets
 /// another limit.
 pub const DEFAULT_WAIT_LIMIT: u64 = 100;

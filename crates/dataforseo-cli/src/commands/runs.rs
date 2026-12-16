@@ -4,10 +4,12 @@
 //! run's results; `prune` deletes old runs. Runs older than 30 days are deleted on their
 //! own, because the API no longer holds their results.
 //!
-//! Resume never posts and never pays: it fetches again every result that is ready, those
-//! printed before included, so that one command always yields the run's complete output.
-//! It asks the host the run posted to, waits for tasks still queued under the same wait
-//! limit as `dfs api --wait`, and can be repeated until the run is complete.
+//! Resume fetches again every result that is ready, those printed before included, so that
+//! one command always yields the run's complete output. It asks the host the run posted
+//! to, waits for tasks still queued under the same wait limit as `dfs api --wait`, and can
+//! be repeated until the run is complete. It pays for nothing it paid for before: it posts
+//! only the inputs a run stopped at its cost cap never sent, under the cap in force then
+//! (`--max-cost`), and a Live run sends only those.
 
 use std::time::{Duration, Instant};
 
@@ -15,6 +17,7 @@ use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 
 use crate::clock::timestamp;
+use crate::config::parse_max_cost;
 use crate::failure::Failure;
 use crate::ledger::{Ledger, Run};
 use crate::output::{self, RowFormat, counted};
@@ -48,7 +51,8 @@ pub enum RunsCommand {
 #[derive(Debug, Args)]
 #[command(after_help = "Examples:\n  \
     dfs runs resume mj3x9k2fq7a1\n  \
-    dfs runs resume mj3x9k2fq7a1 --wait-limit 300 --fields title,url")]
+    dfs runs resume mj3x9k2fq7a1 --wait-limit 300 --fields title,url\n  \
+    dfs runs resume mj3x9k2fq7a1 --max-cost 5")]
 pub struct ResumeArgs {
     /// The run's id, as `dfs runs list` shows it
     pub id: String,
@@ -65,6 +69,12 @@ pub struct ResumeArgs {
     /// it is set, applies otherwise
     #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..))]
     pub wait_limit: Option<u64>,
+
+    /// The most the whole run may cost, in USD, the cost of what it sent before included.
+    /// A run the cost cap stopped posts the inputs it never sent while its cost is below
+    /// this. The cost-cap setting, 1 unless it is set, applies otherwise
+    #[arg(long, value_name = "USD", value_parser = parse_max_cost)]
+    pub max_cost: Option<f64>,
 
     #[command(flatten)]
     pub shape: ShapeArgs,
@@ -126,6 +136,7 @@ fn resume(shell: &mut Shell, args: ResumeArgs) -> Result<(), Failure> {
         full: args.full,
         wait_limit: args.wait_limit,
         concurrency: None,
+        max_cost: args.max_cost,
     };
     workflow::resume(shell, &shape, &ledger, run, options, started)
 }

@@ -19,8 +19,16 @@
 //! stops listing a task once the task is collected, keeps 3 days and 1,000 tasks, and on the
 //! sandbox lists dummy tasks, while asking for a result is free and always answers.
 //!
-//! `dfs runs resume` collects a recorded run the same way, without posting: it fetches every
-//! result again, those printed before included, from the host the run posted to.
+//! Posting is bounded by the cost cap: 1 USD unless the config file or `--max-cost` sets
+//! another. The first post of a run always goes; each later one goes only while the cost the
+//! API reported for the run stays below the cap, so a run passes its cap by at most one
+//! post. A run the cap stops is collected as far as it was posted, and the command exits 7
+//! with the run id, its cost, the cap and the command that goes on under a higher one.
+//!
+//! `dfs runs resume` collects a recorded run the same way: it fetches every result again,
+//! those printed before included, from the host the run posted to. It posts nothing a run
+//! posted before: only the inputs a run stopped at its cost cap never sent, under the cap
+//! in force then.
 
 use std::collections::HashSet;
 use std::time::{Duration, Instant as StdInstant, SystemTime};
@@ -32,7 +40,9 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until, timeout_at};
 
 use crate::bulk::{POST_BATCH, Sink, finished};
-use crate::config::{Config, ConfigFile, DEFAULT_CONCURRENCY, DEFAULT_WAIT_LIMIT, MAX_CONCURRENCY};
+use crate::config::{
+    Config, ConfigFile, DEFAULT_CONCURRENCY, DEFAULT_COST_CAP, DEFAULT_WAIT_LIMIT, MAX_CONCURRENCY,
+};
 use crate::credentials::{self, Credentials};
 use crate::env::PROFILE_VAR;
 use crate::exit::FailureKind;
@@ -165,6 +175,8 @@ pub struct Options {
     pub wait_limit: Option<u64>,
     /// How many requests `--concurrency` sends at once.
     pub concurrency: Option<u32>,
+    /// The cost cap `--max-cost` gives, in USD.
+    pub max_cost: Option<f64>,
 }
 
 /// What a run posts: each input as the ledger records it, and the task object it is posted
@@ -193,12 +205,15 @@ impl Tasks {
 }
 
 /// What a run reads from its flags and the config file, besides the credentials.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Settings {
     /// The longest the run waits for its tasks.
     pub limit: Duration,
     /// How many requests it sends at once.
     pub concurrency: usize,
+    /// The most it may cost, in USD: once the cost reported for it reaches this, it sends
+    /// no further request.
+    pub cost_cap: f64,
 }
 
 /// Runs the workflow for `tasks`, posted to `plan`'s task-post endpoint: records the run,
@@ -217,7 +232,7 @@ pub fn run(
         mut tasks,
         bulk,
     } = tasks;
-    let (settings, credentials) = settings(shell, options.wait_limit, options.concurrency)?;
+    let (settings, credentials) = settings(shell, &options)?;
     let sandbox = shell.options().sandbox;
     let client = credentials::connect(shell, credentials, sandbox)?;
     let ledger = shell.ledger()?;
@@ -236,9 +251,7 @@ pub fn run(
         bulk,
     })?;
     for task in &mut tasks {
-        if task.get("tag").is_none_or(Value::is_null) {
-            task.insert("tag".to_owned(), run.tag.clone().into());
-        }
+        tag_task(task, &run.tag);
     }
 
     shell.note(&format!(
@@ -248,27 +261,30 @@ pub fn run(
         plan.post.path(),
         settings.limit.as_secs()
     ));
-    let poster = Poster {
-        client: &client,
-        ledger: &ledger,
-        reporter: shell.reporter(),
-        path: plan.post.path(),
-        task_list: lost::task_list_of(plan.post),
-        resume: resume_hint(shell, &run.id),
-    };
+    let poster = Poster::new(shell, &client, &ledger, plan.post, &run, settings.cost_cap);
     let collector = Collector::new(shell, &client, &ledger, options, settings, started);
     let mut sink = Sink::of_run(shell, shape, bulk);
+    let positions = (0..tasks.len()).collect();
     let collection = shell::block_on(async {
-        poster.post(&mut run, tasks).await?;
+        poster.post(&mut run, positions, tasks).await?;
         collector.collect(&mut run, true, &mut sink).await
     })?;
     let printed = sink.finish();
-    finish(shell, &run, collection?, printed, settings.limit, started)
+    finish(shell, &run, collection?, printed, settings, started)
 }
 
-/// Collects a recorded run again, without posting, and prints its results as [`run`]
-/// does: every result that is ready, those printed before included, from the host the run
-/// posted to. `started` is when the command started: the wait limit counts from it.
+/// Tags a task with `tag`, unless the caller tagged it.
+fn tag_task(task: &mut Map<String, Value>, tag: &str) {
+    if task.get("tag").is_none_or(Value::is_null) {
+        task.insert("tag".to_owned(), tag.into());
+    }
+}
+
+/// Collects a recorded run again and prints its results as [`run`] does: every result that
+/// is ready, those printed before included, from the host the run posted to. A run its cost
+/// cap stopped first posts the inputs it never sent, under the cap in force now; a Live run
+/// sends them (see [`crate::bulk::resume`]). `started` is when the command started: the
+/// wait limit counts from it.
 pub fn resume(
     shell: &mut Shell,
     shape: &Shape,
@@ -279,6 +295,10 @@ pub fn resume(
 ) -> Result<(), Failure> {
     if run.status == RunStatus::Expired {
         return Err(expired_failure(&run.id));
+    }
+    let capped = run.status == RunStatus::StoppedAtCostCap;
+    if run.results.is_empty() && capped {
+        return crate::bulk::resume(shell, shape, ledger, run, &options, started);
     }
     if run.results.is_empty() {
         return Err(Failure::usage(format!(
@@ -300,26 +320,78 @@ pub fn resume(
             run.tag
         )));
     }
-    let (settings, credentials) = settings(shell, options.wait_limit, options.concurrency)?;
+    let (settings, credentials) = settings(shell, &options)?;
     let client = credentials::connect(shell, credentials, run.sandbox)?;
+    let unposted = if capped {
+        run.unposted_inputs()
+    } else {
+        Vec::new()
+    };
+    let tasks: Vec<Map<String, Value>> = unposted
+        .iter()
+        .filter_map(|&input| match run.inputs.get(input) {
+            Some(Value::Object(task)) => {
+                let mut task = task.clone();
+                tag_task(&mut task, &run.tag);
+                Some(task)
+            }
+            _ => None,
+        })
+        .collect();
+    if tasks.len() != unposted.len() {
+        return Err(Failure::unexpected(format!(
+            "run {} records an input that is not a task object",
+            run.id
+        )));
+    }
+    let poster = if tasks.is_empty() {
+        None
+    } else {
+        let post = Catalogue::embedded().get(&run.endpoint).ok_or_else(|| {
+            Failure::unexpected(format!("{} is not in the catalogue", run.endpoint))
+        })?;
+        shell.note(&format!(
+            "run {}: posting the {} it never sent, under a cost cap of {} USD",
+            run.id,
+            counted(tasks.len(), "input"),
+            output::cost(settings.cost_cap)
+        ));
+        Some(Poster::new(
+            shell,
+            &client,
+            ledger,
+            post,
+            &run,
+            settings.cost_cap,
+        ))
+    };
     let collector = Collector::new(shell, &client, ledger, options, settings, started);
     let mut sink = Sink::of_run(shell, shape, run.bulk);
-    let collection = shell::block_on(collector.collect(&mut run, false, &mut sink))?;
+    let collection = shell::block_on(async {
+        if let Some(poster) = poster {
+            poster.post(&mut run, unposted, tasks).await?;
+        }
+        collector.collect(&mut run, false, &mut sink).await
+    })?;
     let printed = sink.finish();
-    finish(shell, &run, collection?, printed, settings.limit, started)
+    finish(shell, &run, collection?, printed, settings, started)
 }
 
 /// The settings and the credentials of a run, from one reading of the config file at most.
-/// The wait limit is the flag's, else the config file's, else 100 seconds; the concurrency
-/// the flag's, else the config file's, else 5, and never more than 30.
-pub fn settings(
-    shell: &Shell,
-    wait_limit: Option<u64>,
-    concurrency: Option<u32>,
-) -> Result<(Settings, Credentials), Failure> {
+/// Each setting is the flag's, else the config file's, else its default: a wait limit of
+/// 100 seconds, a concurrency of 5 (and never more than 30), and a cost cap of 1 USD.
+pub fn settings(shell: &Shell, options: &Options) -> Result<(Settings, Credentials), Failure> {
+    let Options {
+        wait_limit,
+        concurrency,
+        max_cost,
+        ..
+    } = *options;
     let (config, credentials) = match credentials::from_env(shell.env()) {
         // Nothing is left to read from the file.
-        Some(credentials) if wait_limit.is_some() && concurrency.is_some() => {
+        Some(credentials)
+            if wait_limit.is_some() && concurrency.is_some() && max_cost.is_some() =>
+        {
             (Config::default(), credentials)
         }
         Some(credentials) => (ConfigFile::open(shell)?.1, credentials),
@@ -339,6 +411,7 @@ pub fn settings(
     let settings = Settings {
         limit: Duration::from_secs(seconds),
         concurrency: usize::try_from(concurrency).unwrap_or(1),
+        cost_cap: max_cost.or(config.cost_cap).unwrap_or(DEFAULT_COST_CAP),
     };
     Ok((settings, credentials))
 }
@@ -346,7 +419,7 @@ pub fn settings(
 /// The command that collects a run again. It names the profile `--profile` or
 /// `DATAFORSEO_PROFILE` chose, because the run's tasks can only be fetched by the account
 /// that posted them, and another shell may not set that variable.
-fn resume_command(shell: &Shell, id: &str) -> String {
+pub fn resume_command(shell: &Shell, id: &str) -> String {
     let profile = shell
         .options()
         .profile
@@ -400,26 +473,61 @@ struct Poster<'a> {
     task_list: Option<&'static Endpoint>,
     /// The hint that names the command that collects the run again.
     resume: String,
+    /// The run's cost cap, in USD.
+    cost_cap: f64,
 }
 
-impl Poster<'_> {
-    /// Posts `tasks`, [`POST_BATCH`] to a request, and records in the run each task the API
-    /// accepted, which input it covers, and what it cost.
+impl<'a> Poster<'a> {
+    fn new(
+        shell: &Shell,
+        client: &'a Client,
+        ledger: &'a Ledger,
+        post: &'a Endpoint,
+        run: &Run,
+        cost_cap: f64,
+    ) -> Self {
+        Self {
+            client,
+            ledger,
+            reporter: shell.reporter(),
+            path: post.path(),
+            task_list: lost::task_list_of(post),
+            resume: resume_hint(shell, &run.id),
+            cost_cap,
+        }
+    }
+
+    /// Posts `tasks`, which cover the inputs at `positions`, [`POST_BATCH`] to a request,
+    /// and records in the run each task the API accepted, which input it covers, and what it
+    /// cost.
+    ///
+    /// The run's first post always goes; a later one only while the run's cost is below the
+    /// cap. When the cap stops the posting, the run is [`RunStatus::StoppedAtCostCap`], and
+    /// what it posted is collected as usual.
     ///
     /// A post that fails stops the posting; a post that got no reply first goes through the
     /// lost-reply check ([`Poster::post_batch`]). When no task was posted before the failure,
     /// the run is deleted; otherwise it is kept with the tasks it has, to be collected by a
     /// resume. When the API accepted no task at all there is nothing to collect: the run is
     /// deleted, and the first task's failure returned.
-    async fn post(&self, run: &mut Run, tasks: Vec<Map<String, Value>>) -> Result<(), Failure> {
+    async fn post(
+        &self,
+        run: &mut Run,
+        positions: Vec<usize>,
+        tasks: Vec<Map<String, Value>>,
+    ) -> Result<(), Failure> {
         let mut first_failure = None;
-        let mut offset = 0;
-        for batch in batches(tasks, POST_BATCH) {
-            let count = batch.len();
-            let positions = (offset..offset + count).collect();
+        let mut capped = false;
+        let batches = batches(positions, POST_BATCH)
+            .into_iter()
+            .zip(batches(tasks, POST_BATCH));
+        for (positions, batch) in batches {
+            if !run.tasks.is_empty() && run.cost >= self.cost_cap {
+                capped = true;
+                break;
+            }
             let failure = self.post_batch(run, positions, batch).await?;
             first_failure = first_failure.or(failure);
-            offset += count;
             self.ledger.save(run)?;
         }
         if run
@@ -434,7 +542,11 @@ impl Poster<'_> {
                 None => Failure::unexpected("the API accepted the request but created no task"),
             });
         }
-        run.status = RunStatus::Waiting;
+        run.status = if capped {
+            RunStatus::StoppedAtCostCap
+        } else {
+            RunStatus::Waiting
+        };
         self.ledger.save(run)
     }
 
@@ -705,6 +817,7 @@ impl<'a> Collector<'a> {
             && Catalogue::embedded()
                 .get(&run.results)
                 .is_some_and(Endpoint::has_trimmed_response);
+        let capped = run.status == RunStatus::StoppedAtCostCap;
         let mut fetched = vec![false; run.tasks.len()];
         let mut collection = Collection::default();
         let mut wait = wait_first;
@@ -775,6 +888,9 @@ impl<'a> Collector<'a> {
 
         run.status = if expired {
             RunStatus::Expired
+        } else if capped {
+            // The inputs it never sent wait for a resume under a higher cap.
+            RunStatus::StoppedAtCostCap
         } else if pending(run, &fetched).is_empty() {
             RunStatus::Complete
         } else if run
@@ -845,7 +961,7 @@ fn finish(
     run: &Run,
     collection: Collection,
     printed: Result<(), Failure>,
-    limit: Duration,
+    settings: Settings,
     started: StdInstant,
 ) -> Result<(), Failure> {
     let tasks = run.tasks.len();
@@ -880,6 +996,8 @@ fn finish(
             None => resume,
         };
         Some(stopped.with_hint(hint))
+    } else if run.status == RunStatus::StoppedAtCostCap {
+        Some(cost_cap_failure(shell, run, settings.cost_cap))
     } else if pending > 0 {
         Some(
             Failure::new(
@@ -887,7 +1005,7 @@ fn finish(
                 format!(
                     "the wait limit of {} s was reached with {pending} of {} not ready yet \
                      (run {})",
-                    limit.as_secs(),
+                    settings.limit.as_secs(),
                     counted(tasks, "task"),
                     run.id
                 ),
@@ -900,6 +1018,28 @@ fn finish(
             .map(|first| failure_of(first).of_tasks(failed.len(), tasks))
     };
     output::conclude(shell, failure, printed)
+}
+
+/// The failure of a run its cost cap stopped before every input was sent: it names the run,
+/// its cost, the cap, and the command that goes on under a higher cap.
+pub fn cost_cap_failure(shell: &Shell, run: &Run, cost_cap: f64) -> Failure {
+    let unsent = run.unposted_inputs().len();
+    Failure::new(
+        FailureKind::CostCap,
+        format!(
+            "run {} reached its cost cap: it has cost {} USD, and the cap is {} USD; {unsent} \
+             of {} were not sent",
+            run.id,
+            output::cost(run.cost),
+            output::cost(cost_cap),
+            counted(run.inputs.len(), "input")
+        ),
+    )
+    .with_hint(format!(
+        "What it sent is kept, and collected again at no cost. Send the rest with `{} \
+         --max-cost <n>`, n being the most the whole run may cost, in USD.",
+        resume_command(shell, &run.id)
+    ))
 }
 
 /// Reports each failed task of a run on stderr with the input it covers, its API code and

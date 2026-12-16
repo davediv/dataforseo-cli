@@ -8,6 +8,11 @@ use serde_json::{Map, Value};
 use crate::exit::FailureKind;
 use crate::output::counted;
 
+/// The DataForSEO status code of a request refused because the account's own cost limit,
+/// set in the DataForSEO dashboard, was reached. It is the limit across runs; the CLI keeps
+/// none of its own.
+pub const ACCOUNT_COST_LIMIT: u32 = 40203;
+
 /// Why a command failed.
 ///
 /// It is printed once, on stderr: as one JSON object for a script ([`Failure::to_json`]),
@@ -63,9 +68,22 @@ impl Failure {
         ))
     }
 
-    /// Adds the DataForSEO status code that came with the failure.
+    /// Adds the DataForSEO status code that came with the failure. The code of the
+    /// account's own cost limit ([`ACCOUNT_COST_LIMIT`]) also says what it means and what
+    /// to do.
     pub fn with_api_code(mut self, code: u32) -> Self {
         self.api_code = Some(code);
+        if code == ACCOUNT_COST_LIMIT {
+            self.message = format!(
+                "the account's own cost limit, set in the DataForSEO dashboard, was reached: {}",
+                self.message
+            );
+            self.hint = Some(
+                "Raise or remove the limit in the DataForSEO dashboard, or wait until the \
+                 period it counts is over. It is separate from the cost cap of a run."
+                    .to_owned(),
+            );
+        }
         self
     }
 
@@ -169,12 +187,16 @@ impl fmt::Display for Failure {
 /// says how often it tried, and that retrying later may help.
 impl From<&dataforseo_client::Error> for Failure {
     fn from(error: &dataforseo_client::Error) -> Self {
-        Self {
+        let failure = Self {
             kind: error.into(),
-            api_code: error.api_code(),
+            api_code: None,
             message: error.message().to_owned(),
             hint: retries_hint(error),
             retryable: error.is_retryable(),
+        };
+        match error.api_code() {
+            Some(code) => failure.with_api_code(code),
+            None => failure,
         }
     }
 }
