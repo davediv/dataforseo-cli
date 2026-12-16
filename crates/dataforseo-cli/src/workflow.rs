@@ -431,6 +431,7 @@ impl Poster<'_> {
             .iter()
             .all(|task| task.status == TaskStatus::Failed)
         {
+            report_failed_tasks(&self.reporter, run);
             self.ledger.delete(&run.id)?;
             return Err(match first_failure {
                 Some(first) => Failure::from(&first),
@@ -718,8 +719,8 @@ fn result_path(results: &str, id: &str, trimmed: bool) -> String {
 /// summary goes on stderr, then the failure the run ended in, if any. Expired results end it
 /// as rejected (exit 4); a failure that stopped the collection, such as a network failure,
 /// as that failure, with the resume command in its hint; tasks still queued at the wait
-/// limit `limit` (exit 6); failed tasks in a failure of their own (exit 4) or a partial
-/// failure (exit 5).
+/// limit `limit` (exit 6); failed tasks, each reported on stderr with its input, in a
+/// failure of their own when every task failed (exit 4) or a partial failure (exit 5).
 fn finish(
     shell: &Shell,
     run: &Run,
@@ -748,6 +749,7 @@ fn finish(
         )
     );
 
+    report_failed_tasks(&shell.reporter(), run);
     shell.note(&summary);
     let resume = resume_hint(shell, &run.id);
     let failure = if run.status == RunStatus::Expired {
@@ -779,6 +781,32 @@ fn finish(
             .map(|first| failure_of(first).of_tasks(failed.len(), tasks))
     };
     output::conclude(shell, failure, printed)
+}
+
+/// Reports each failed task of a run on stderr with the input it covers, its API code and
+/// its message (see [`Reporter::report_part`]), when the run has more than one input: a run
+/// of one ends in that task's own failure.
+pub fn report_failed_tasks(reporter: &Reporter, run: &Run) {
+    if run.inputs.len() < 2 {
+        return;
+    }
+    for task in run
+        .tasks
+        .iter()
+        .filter(|task| task.status == TaskStatus::Failed)
+    {
+        let input = input_of(&run.inputs, task).cloned().unwrap_or_default();
+        let failure = failure_of(task);
+        let mut record = Map::new();
+        record.insert("task_id".to_owned(), task.id.as_str().into());
+        record.insert("input".to_owned(), input.clone());
+        if let Some(code) = task.status_code {
+            record.insert("api_code".to_owned(), code.into());
+        }
+        record.insert("message".to_owned(), failure.message().into());
+        let text = format!("{} · {failure}", output::text_of(&input));
+        reporter.report_part(&Value::Object(record), &text);
+    }
 }
 
 /// The failure a failed task of the ledger stands for.

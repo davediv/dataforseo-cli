@@ -15,6 +15,7 @@ use anstream::stream::{AsLockedWrite, RawStream};
 use anstyle::{AnsiColor, Style};
 use clap::builder::StyledStr;
 use dataforseo_client::{Client, ClientBuilder, Event, Host};
+use serde_json::Value;
 
 use crate::cli::GlobalOptions;
 use crate::env::Env;
@@ -371,6 +372,17 @@ impl Reporter {
         } else {
             let style = self.style(ERROR_STYLE);
             self.line(&format!("{style}error:{style:#} {failure}"));
+        }
+    }
+
+    /// Prints a failure that does not stop the command, such as one task of a batch:
+    /// `record`, one JSON object, for a script; `text` after a label for a person.
+    pub fn report_part(&self, record: &Value, text: &str) {
+        if self.structured {
+            self.line(&record.to_string());
+        } else {
+            let style = self.style(ERROR_STYLE);
+            self.line(&format!("{style}failed:{style:#} {text}"));
         }
     }
 

@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use dataforseo_cli::ledger::{RunStatus, TaskStatus};
 use serde_json::{Value, json};
 use support::{Dfs, TASK_POST, TASK_POST_PATH, block_on, ok, requests, requests_by};
 use tempfile::TempDir;
@@ -47,9 +48,42 @@ fn input_keywords(rows: &[Value]) -> Vec<String> {
         .collect()
 }
 
+/// How the mock API ends a task, by its keyword: one starting with `bad` is rejected as
+/// invalid, one starting with `gone` fails once queued, one starting with `none` finds no
+/// results (`40102`), and any other succeeds.
+fn ending_of(keyword: &str) -> (u32, &'static str) {
+    if keyword.starts_with("bad") {
+        (40501, "Invalid Field: 'keyword'.")
+    } else if keyword.starts_with("gone") {
+        (40404, "Target page not found.")
+    } else if keyword.starts_with("none") {
+        (40102, "No Search Results.")
+    } else {
+        (20000, "Ok.")
+    }
+}
+
+/// The input lines of these keywords.
+fn lines_of(keywords: &[&str]) -> String {
+    keywords
+        .iter()
+        .map(|keyword| format!("{{\"keyword\":\"{keyword}\"}}\n"))
+        .collect()
+}
+
+/// The JSON lines of stderr that report a failed task: those with an `input`.
+fn failed_tasks(stderr: &str) -> Vec<Value> {
+    stderr
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|line| line.get("input").is_some())
+        .collect()
+}
+
 // ------------------------------------------------------------ task posts
 
-/// Answers each task post with one created task per task posted, every id new.
+/// Answers each task post with one task per task posted, every id new and ending in the
+/// task's keyword. A task [`ending_of`] rejects is rejected; any other is created.
 struct Posts {
     made: AtomicUsize,
 }
@@ -63,11 +97,16 @@ impl Respond for Posts {
             .iter()
             .map(|task| {
                 let n = self.made.fetch_add(1, Ordering::SeqCst);
+                let keyword = task["keyword"].as_str().unwrap_or_default();
+                let (code, message) = match ending_of(keyword) {
+                    rejected @ (40501, _) => rejected,
+                    _ => (20100, "Task Created."),
+                };
                 json!({
-                    "id": format!("task-{n}"),
-                    "status_code": 20100,
-                    "status_message": "Task Created.",
-                    "cost": 0.0006,
+                    "id": format!("task-{n}-{keyword}"),
+                    "status_code": code,
+                    "status_message": message,
+                    "cost": if code == 20100 { 0.0006 } else { 0.0 },
                     "data": task,
                     "result": null,
                 })
@@ -81,7 +120,8 @@ impl Respond for Posts {
     }
 }
 
-/// Answers a task's trimmed result with one item naming the task.
+/// Answers a task's trimmed result with one item naming the task, or as [`ending_of`]
+/// ends the task its id names.
 struct Results;
 
 impl Respond for Results {
@@ -94,6 +134,13 @@ impl Respond for Results {
             .and_then(|last| last.strip_suffix(".ai"))
             .expect("a task id")
             .to_owned();
+        let keyword = id.splitn(3, '-').nth(2).unwrap_or_default();
+        match ending_of(keyword) {
+            (20000, _) => {}
+            (code, message) => {
+                return ok(json!({"id": id, "status_code": code, "status_message": message}));
+            }
+        }
         ok(json!({
             "id": id,
             "status_code": 20000,
@@ -299,16 +346,22 @@ impl Respond for Live {
         self.arrivals.lock().unwrap().push(Instant::now());
         let body = body_of(request);
         let keyword = body[0]["keyword"].as_str().expect("a keyword").to_owned();
+        let (code, message) = ending_of(&keyword);
+        let result = if code == 20000 {
+            json!([{"keyword": keyword, "items": [{"type": "organic", "rank_absolute": 1}]}])
+        } else {
+            Value::Null
+        };
         ok(json!({
             "status_code": 20000,
             "status_message": "Ok.",
             "tasks": [{
                 "id": format!("live-{keyword}"),
-                "status_code": 20000,
-                "status_message": "Ok.",
+                "status_code": code,
+                "status_message": message,
                 "cost": 0.002,
                 "data": body[0],
-                "result": [{"keyword": keyword, "items": [{"type": "organic", "rank_absolute": 1}]}],
+                "result": result,
             }],
         }))
         .set_delay((self.delay_of)(&keyword))
@@ -470,4 +523,184 @@ fn fields_and_format_shape_the_rows_of_a_bulk_run() {
     assert_eq!(lines.remove(0), "input.keyword,rank_absolute");
     lines.sort_unstable();
     assert_eq!(lines, ["kw0,1", "kw1,1"]);
+}
+
+// ------------------------------------------------------------ partial failure
+
+/// 100 keywords, of which those at 10, 50 and 90 are named `failing`, such as `bad`.
+fn hundred_with_three(failing: &str) -> Vec<String> {
+    (0..100)
+        .map(|n| match n {
+            10 | 50 | 90 => format!("{failing}{n}"),
+            _ => format!("kw{n}"),
+        })
+        .collect()
+}
+
+fn lines_of_owned(keywords: &[String]) -> String {
+    lines_of(&keywords.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+/// Checks a run of 100 tasks of which 3 failed: 97 rows on stdout, one line per failure on
+/// stderr with its input, code and message, and exit 5.
+fn assert_three_of_100_failed(ran: &support::Ran, failing: &str, code: u32) {
+    assert_eq!(ran.code, 5, "{}", ran.stderr);
+    let rows = ndjson(&ran.stdout);
+    assert_eq!(rows.len(), 97);
+    assert!(
+        input_keywords(&rows)
+            .iter()
+            .all(|keyword| keyword.starts_with("kw"))
+    );
+    let mut failed = failed_tasks(&ran.stderr);
+    failed.sort_by_key(|line| {
+        line["input"]["keyword"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    });
+    let keywords: Vec<&str> = failed
+        .iter()
+        .map(|line| line["input"]["keyword"].as_str().expect("an input"))
+        .collect();
+    assert_eq!(
+        keywords,
+        [
+            format!("{failing}10"),
+            format!("{failing}50"),
+            format!("{failing}90")
+        ]
+    );
+    for line in &failed {
+        assert_eq!(line["api_code"], code, "{line}");
+        assert!(
+            line["message"].as_str().is_some_and(|m| !m.is_empty()),
+            "{line}"
+        );
+    }
+    let error = ran.last_error();
+    assert_eq!(error["kind"], "partial_failure", "{error}");
+}
+
+#[test]
+fn tasks_rejected_at_posting_are_reported_and_the_rest_printed_with_exit_5() {
+    let server = queue_server();
+    let dfs = Dfs::signed_in_at(&server).stdin(&lines_of_owned(&hundred_with_three("bad")));
+
+    let ran = dfs.run(&["api", TASK_POST, "--input", "-"]);
+
+    assert_three_of_100_failed(&ran, "bad", 40501);
+    let run = &dfs.runs()[0];
+    assert_eq!(run.status, RunStatus::Complete);
+    let failed: Vec<&str> = run
+        .tasks
+        .iter()
+        .filter(|task| task.status == TaskStatus::Failed)
+        .map(|task| task.id.as_str())
+        .collect();
+    assert_eq!(failed, ["task-10-bad10", "task-50-bad50", "task-90-bad90"]);
+    assert_eq!(
+        requests_by(&server, "GET").len(),
+        97,
+        "a rejected task is not collected"
+    );
+}
+
+#[test]
+fn tasks_that_fail_once_queued_are_reported_and_a_resume_gives_the_same_split() {
+    let server = queue_server();
+    let dfs = Dfs::signed_in_at(&server).stdin(&lines_of_owned(&hundred_with_three("gone")));
+
+    let ran = dfs.run(&["api", TASK_POST, "--input", "-"]);
+
+    assert_three_of_100_failed(&ran, "gone", 40404);
+    let run = &dfs.runs()[0];
+    assert_eq!(run.status, RunStatus::Complete);
+    assert_eq!(
+        run.tasks
+            .iter()
+            .filter(|task| task.status == TaskStatus::Failed)
+            .count(),
+        3
+    );
+
+    let resumed = dfs.run(&["runs", "resume", &run.id]);
+    assert_three_of_100_failed(&resumed, "gone", 40404);
+}
+
+#[test]
+fn a_task_with_no_results_is_a_success_with_zero_rows() {
+    let server = queue_server();
+    let dfs = Dfs::signed_in_at(&server).stdin(&lines_of(&["kw1", "none2", "kw3"]));
+
+    let ran = dfs.run(&["api", TASK_POST, "--input", "-"]);
+
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(input_keywords(&ndjson(&ran.stdout)).len(), 2);
+    assert!(failed_tasks(&ran.stderr).is_empty(), "{}", ran.stderr);
+    assert!(
+        dfs.runs()[0]
+            .tasks
+            .iter()
+            .all(|task| task.status == TaskStatus::Collected)
+    );
+}
+
+#[test]
+fn a_run_whose_every_task_is_rejected_exits_4() {
+    let server = queue_server();
+
+    let ran = Dfs::signed_in_at(&server)
+        .stdin(&lines_of(&["bad1", "bad2", "bad3"]))
+        .run(&["api", TASK_POST, "--input", "-"]);
+
+    assert_eq!(ran.code, 4, "{}", ran.stderr);
+    assert_eq!(failed_tasks(&ran.stderr).len(), 3);
+    assert_eq!(ran.last_error()["kind"], "api_rejection");
+    assert!(ran.stdout.is_empty());
+}
+
+#[test]
+fn live_tasks_that_fail_are_reported_with_exit_5_and_no_results_is_no_failure() {
+    let (server, _) = live_server(|_| Duration::ZERO);
+    let dfs = Dfs::signed_in_at(&server).stdin(&lines_of(&["kw1", "bad2", "none3", "kw4"]));
+
+    let ran = dfs.run(&["api", LIVE, "--input", "-"]);
+
+    assert_eq!(ran.code, 5, "{}", ran.stderr);
+    let mut keywords = input_keywords(&ndjson(&ran.stdout));
+    keywords.sort();
+    assert_eq!(keywords, ["kw1", "kw4"]);
+    let failed = failed_tasks(&ran.stderr);
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["input"], json!({"keyword": "bad2"}));
+    assert_eq!(failed[0]["api_code"], 40501);
+    let run = &dfs.runs()[0];
+    assert_eq!(run.status, RunStatus::Complete);
+
+    let (server, _) = live_server(|_| Duration::ZERO);
+    let ran = Dfs::signed_in_at(&server)
+        .stdin(&lines_of(&["bad1", "bad2"]))
+        .run(&["api", LIVE, "--input", "-"]);
+    assert_eq!(ran.code, 4, "{}", ran.stderr);
+}
+
+#[test]
+fn a_person_reads_each_failed_task_on_one_line() {
+    let (server, _) = live_server(|_| Duration::ZERO);
+
+    let ran = Dfs::signed_in_at(&server)
+        .on_terminal()
+        .stdin(&lines_of(&["kw1", "bad2"]))
+        .run(&["api", LIVE, "--input", "-"]);
+
+    assert_eq!(ran.code, 5, "{}", ran.stderr);
+    assert!(
+        ran.stderr
+            .lines()
+            .any(|line| line.starts_with("failed: {\"keyword\":\"bad2\"}")
+                && line.contains("Invalid Field")),
+        "{}",
+        ran.stderr
+    );
 }

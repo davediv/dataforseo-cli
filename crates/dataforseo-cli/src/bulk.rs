@@ -13,6 +13,10 @@
 //! Either way the run is recorded in the ledger, and its rows stream to stdout as NDJSON in
 //! the order the tasks complete ([`Sink`]): each row is an item of a task's result, or the
 //! result itself when it has no items, with the task's input under [`INPUT_KEY`].
+//!
+//! Nothing paid for is lost when some tasks fail: the rows of the others are printed as
+//! usual, each failed task is one line on stderr with its input, API code and message, and
+//! the command exits 5. When every task fails it exits with the code of that failure.
 
 use std::collections::HashSet;
 use std::fs;
@@ -300,8 +304,8 @@ pub struct Live {
 ///
 /// A request that fails as a whole, such as one the network loses, stops the run: no request
 /// is sent after it, those already sent are still printed, and the run ends in its failure.
-/// Tasks the API failed end it in a failure of their own (exit 4) or a partial failure
-/// (exit 5).
+/// Each task the API failed is reported on stderr with its input, and ends the run in a
+/// failure of its own when every task failed (exit 4), a partial failure otherwise (exit 5).
 pub fn live(shell: &mut Shell, shape: &Shape, live: Live, started: Instant) -> Result<(), Failure> {
     let (settings, credentials) = workflow::settings(shell, None, live.concurrency)?;
     let sandbox = shell.options().sandbox;
@@ -448,6 +452,7 @@ fn conclude(
         .iter()
         .filter(|task| task.status == TaskStatus::Failed)
         .collect();
+    workflow::report_failed_tasks(&shell.reporter(), &run);
     shell.note(&format!(
         "run {} · {} of {} sent{}",
         run.id,
