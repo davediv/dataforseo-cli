@@ -10,11 +10,12 @@
 //! instead, and is sent as it is.
 
 use dataforseo_client::catalogue::{Endpoint, ParameterLocation, ParameterType, placeholder};
-use dataforseo_client::{Method, bare_path};
-use serde_json::{Map, Number, Value};
+use dataforseo_client::{Method, bare_path, normalise_path};
+use serde_json::{Map, Number, Value, json};
 
 use crate::failure::Failure;
 use crate::output::text_of;
+use crate::shell::Shell;
 use crate::suggest;
 
 /// How many names an unknown parameter's error suggests.
@@ -29,6 +30,19 @@ pub struct Request {
     pub path: String,
     /// The JSON body of a POST request.
     pub body: Option<Value>,
+}
+
+/// A request as `--dry-run` prints it: its method, path, URL and body.
+pub fn planned(shell: &Shell, request: &Request) -> Result<Value, Failure> {
+    // The URL depends on the host and never on the credentials, which a dry run does not
+    // need, and the client itself is never built.
+    let url = shell.client("", "").url(&request.path)?;
+    Ok(json!({
+        "method": request.method.as_str(),
+        "path": normalise_path(&request.path),
+        "url": url,
+        "body": request.body,
+    }))
 }
 
 /// One `name=value` argument, split.

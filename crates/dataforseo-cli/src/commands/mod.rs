@@ -9,6 +9,7 @@ pub mod describe;
 pub mod geo;
 pub mod runs;
 pub mod search;
+pub mod serp;
 
 use crate::cli::Command;
 use crate::failure::Failure;
@@ -26,5 +27,6 @@ pub fn execute(command: Command, shell: &mut Shell) -> Result<(), Failure> {
         Command::Locations(args) => geo::execute(geo::List::Locations, args, shell),
         Command::Runs(command) => runs::execute(command, shell),
         Command::Search(args) => search::execute(args, shell),
+        Command::Serp(command) => serp::execute(command, shell),
     }
 }

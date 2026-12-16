@@ -83,6 +83,21 @@ impl Shape {
         }
     }
 
+    /// Whether `--jq` gave a filter.
+    pub fn has_jq(&self) -> bool {
+        self.jq.is_some()
+    }
+
+    /// The fields `--fields` keeps of one row, each under its dotted path, in the order
+    /// given; the row itself when it keeps all.
+    pub fn keep(&self, row: Value) -> Value {
+        if self.fields.is_empty() {
+            row
+        } else {
+            select_row(&row, &self.fields)
+        }
+    }
+
     /// The columns of the rows [`Shape::apply_row`] gives, when they are fixed: the fields
     /// `--fields` keeps, in the order given, unless a filter reshapes them.
     pub fn columns(&self) -> Option<&[String]> {

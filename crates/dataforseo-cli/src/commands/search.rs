@@ -1,11 +1,12 @@
-//! `dfs search`: find endpoints by what they do, in the built-in catalogue. It needs no
-//! network and no credentials.
+//! `dfs search`: find endpoints, and the polished commands that call them, by what they do,
+//! in the built-in catalogue. It needs no network and no credentials.
 //!
 //! A phrase is split into words, and each endpoint scores by where it holds them: a word
 //! of its path counts most, the start of a word of its path less, its description least.
 //! A plural `s` is ignored, so `anchor` finds `anchors`. The phrase as a whole inside the
-//! path scores extra. Equal scores go to the endpoint that answers at once (Live) before
-//! the queued and reference ones, then to the shorter path.
+//! path scores extra. A polished command scores by its name and its endpoint's path, and
+//! what it does. Equal scores go to a polished command first, then to the endpoint that
+//! answers at once (Live) before the queued and reference ones, then to the shorter path.
 
 use std::cmp::Reverse;
 use std::fmt::Write as _;
@@ -16,6 +17,7 @@ use serde_json::{Value, json};
 
 use crate::failure::Failure;
 use crate::output;
+use crate::polished::{self, Spec};
 use crate::shell::Shell;
 
 /// The longest description a result carries, in characters.
@@ -44,58 +46,112 @@ pub fn execute(args: SearchArgs, shell: &mut Shell) -> Result<(), Failure> {
     }
     let readable = || {
         let mut text = String::new();
-        for endpoint in &found {
+        for found in &found {
             // Writing to a String cannot fail.
-            let _ = write!(
-                text,
-                "{}  ({})\n    {}\n",
-                endpoint.path(),
-                endpoint.kind(),
-                summary(endpoint.description())
-            );
+            let _ = match found {
+                Found::Command(spec) => write!(
+                    text,
+                    "dfs {}  (command, calls {})\n    {}\n",
+                    spec.name, spec.endpoint, spec.about
+                ),
+                Found::Endpoint(endpoint) => write!(
+                    text,
+                    "{}  ({})\n    {}\n",
+                    endpoint.path(),
+                    endpoint.kind(),
+                    summary(endpoint.description())
+                ),
+            };
         }
         text
     };
-    let data = || Value::Array(found.iter().map(|endpoint| row(endpoint)).collect());
+    let data = || Value::Array(found.iter().map(row).collect());
     output::print(shell, readable, data)
 }
 
-/// The endpoints that match `phrase`, best first, at most `limit` of them.
-fn search<'a>(catalogue: &'a Catalogue, phrase: &str, limit: usize) -> Vec<&'a Endpoint> {
+/// What a search finds: a polished command or an endpoint.
+#[derive(Debug, Clone, Copy)]
+enum Found<'a> {
+    Command(&'static Spec),
+    Endpoint(&'a Endpoint),
+}
+
+impl Found<'_> {
+    /// The text its path words come from: an endpoint's path, or a command's name and its
+    /// endpoint's path.
+    fn path(&self) -> String {
+        match self {
+            Self::Command(spec) => format!("{} {}", spec.name, spec.endpoint),
+            Self::Endpoint(endpoint) => endpoint.path().to_owned(),
+        }
+    }
+
+    /// What it does.
+    fn description(&self) -> &str {
+        match self {
+            Self::Command(spec) => spec.about,
+            Self::Endpoint(endpoint) => endpoint.description(),
+        }
+    }
+
+    /// Its order among equal scores: a command first, then the endpoints by kind.
+    fn rank(&self) -> u8 {
+        match self {
+            Self::Command(_) => 0,
+            Self::Endpoint(endpoint) => 1 + kind_rank(endpoint.kind()),
+        }
+    }
+}
+
+/// The polished commands and endpoints that match `phrase`, best first, at most `limit`
+/// of them.
+fn search<'a>(catalogue: &'a Catalogue, phrase: &str, limit: usize) -> Vec<Found<'a>> {
     let terms: Vec<String> = words(phrase).collect();
     if terms.is_empty() {
         return Vec::new();
     }
     let joined = terms.join("_");
-    let mut scored: Vec<(u32, usize, &Endpoint)> = catalogue
-        .endpoints()
+    let candidates = polished::COMMANDS
         .iter()
-        .filter_map(|endpoint| {
-            let (points, matched) = score(&terms, &joined, endpoint)?;
-            Some((points, matched, endpoint))
+        .map(|spec| Found::Command(spec))
+        .chain(catalogue.endpoints().iter().map(Found::Endpoint));
+    let mut scored: Vec<(u32, usize, String, Found)> = candidates
+        .filter_map(|found| {
+            let path = found.path();
+            let (points, matched) = score(&terms, &joined, &path, found.description())?;
+            Some((points, matched, path, found))
         })
         .collect();
-    scored.sort_by_key(|&(points, matched, endpoint)| {
-        (
-            Reverse(points),
-            Reverse(matched),
-            kind_rank(endpoint.kind()),
-            endpoint.path().len(),
-            endpoint.path(),
-        )
-    });
+    scored.sort_by(
+        |(points, matched, path, found), (points_b, matched_b, path_b, found_b)| {
+            (
+                Reverse(points),
+                Reverse(matched),
+                found.rank(),
+                path.len(),
+                path,
+            )
+                .cmp(&(
+                    Reverse(points_b),
+                    Reverse(matched_b),
+                    found_b.rank(),
+                    path_b.len(),
+                    path_b,
+                ))
+        },
+    );
     scored
         .into_iter()
         .take(limit)
-        .map(|(_, _, endpoint)| endpoint)
+        .map(|(_, _, _, found)| found)
         .collect()
 }
 
-/// How well an endpoint matches the terms: its points and how many terms it holds. `None`
-/// when it holds none. `joined` is the terms joined by `_`, which earns more where the
-/// path holds them in that order.
-fn score(terms: &[String], joined: &str, endpoint: &Endpoint) -> Option<(u32, usize)> {
-    let path: Vec<String> = words(endpoint.path()).collect();
+/// How well a path and a description match the terms: their points and how many terms
+/// they hold. `None` when they hold none. `joined` is the terms joined by `_`, which earns
+/// more where the path holds them in that order.
+fn score(terms: &[String], joined: &str, path: &str, description: &str) -> Option<(u32, usize)> {
+    let path: Vec<String> = words(path).collect();
     let mut points = 0;
     let mut matched = 0;
     let mut unfound = Vec::new();
@@ -113,7 +169,7 @@ fn score(terms: &[String], joined: &str, endpoint: &Endpoint) -> Option<(u32, us
     }
     // The description is read only for the terms the path lacks, and only as far as it
     // needs to be.
-    for word in words(endpoint.description()) {
+    for word in words(description) {
         if unfound.is_empty() {
             break;
         }
@@ -160,14 +216,25 @@ fn kind_rank(kind: Kind) -> u8 {
     }
 }
 
-/// One result: the endpoint's path, family, kind and a one-line description.
-fn row(endpoint: &Endpoint) -> Value {
-    json!({
-        "path": endpoint.path(),
-        "family": endpoint.family(),
-        "kind": endpoint.kind().as_str(),
-        "description": summary(endpoint.description()),
-    })
+/// One result: the endpoint's path, family, kind and a one-line description. A polished
+/// command also has its `command`, the path is that of the endpoint it calls, and its kind
+/// is `command`.
+fn row(found: &Found) -> Value {
+    match found {
+        Found::Command(spec) => json!({
+            "command": format!("dfs {}", spec.name),
+            "path": spec.endpoint,
+            "family": spec.endpoint.split('/').next().unwrap_or_default(),
+            "kind": "command",
+            "description": spec.about,
+        }),
+        Found::Endpoint(endpoint) => json!({
+            "path": endpoint.path(),
+            "family": endpoint.family(),
+            "kind": endpoint.kind().as_str(),
+            "description": summary(endpoint.description()),
+        }),
+    }
 }
 
 /// A description in one line: its first sentence, cut to [`SUMMARY_LENGTH`] characters.

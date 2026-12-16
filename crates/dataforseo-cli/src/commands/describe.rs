@@ -1,5 +1,6 @@
 //! `dfs describe`: one endpoint's method, family, kind and parameters, from the built-in
-//! catalogue. It needs no network and no credentials.
+//! catalogue; or one polished command's flags, compact fields and examples. It needs no
+//! network and no credentials.
 //!
 //! The specification says nothing machine-readable about which parameters are required,
 //! so neither does `describe`: each parameter's description says it where the API's
@@ -12,6 +13,7 @@ use dataforseo_client::catalogue::{Catalogue, Endpoint, ParameterLocation, famil
 use serde_json::{Value, json};
 
 use crate::failure::Failure;
+use crate::polished::{self, Spec};
 use crate::shell::Shell;
 use crate::{output, suggest};
 
@@ -28,18 +30,85 @@ const SUGGESTIONS: usize = 5;
 #[derive(Debug, Args)]
 pub struct DescribeArgs {
     /// The endpoint's path as the API docs write it, without /v3/, such as
-    /// serp/google/organic/live/advanced
-    #[arg(value_name = "PATH")]
-    pub path: String,
+    /// serp/google/organic/live/advanced; or a polished command, such as serp organic
+    #[arg(required = true, value_name = "PATH|COMMAND")]
+    pub path: Vec<String>,
 }
 
 /// Runs `dfs describe`.
 pub fn execute(args: DescribeArgs, shell: &mut Shell) -> Result<(), Failure> {
+    let words = args.path.join(" ");
+    let name = words.strip_prefix("dfs ").unwrap_or(&words).trim();
+    if let Some(spec) = polished::find(name) {
+        return output::print(shell, || readable_command(spec), || described_command(spec));
+    }
     let catalogue = Catalogue::embedded();
     let endpoint = catalogue
-        .get(&args.path)
-        .ok_or_else(|| unknown_path(catalogue, &args.path))?;
+        .get(name)
+        .ok_or_else(|| unknown_path(catalogue, name))?;
     output::print(shell, || readable(endpoint), || described(endpoint))
+}
+
+/// A polished command as one JSON object: `command`, `description`, `endpoint`, `kind`
+/// (`command`), its `flags`, the compact `fields` of its rows, each with the item field it
+/// comes `from`, and its `examples`.
+fn described_command(spec: &Spec) -> Value {
+    let fields: Vec<Value> = spec
+        .fields
+        .iter()
+        .map(|field| json!({"name": field.name, "from": field.from, "about": field.about}))
+        .collect();
+    let examples: Vec<String> = spec
+        .examples
+        .iter()
+        .map(|example| format!("dfs {example}"))
+        .collect();
+    json!({
+        "command": spec.name,
+        "description": spec.about,
+        "endpoint": spec.endpoint,
+        "kind": "command",
+        "flags": spec.flags(),
+        "fields": fields,
+        "examples": examples,
+    })
+}
+
+/// A polished command for a person: a heading, what it does and calls, then its flags, its
+/// compact fields and its examples.
+fn readable_command(spec: &Spec) -> String {
+    let mut text = format!(
+        "dfs {}\n{}\n\nCalls {} for the complete response, and prints compact rows; --full \
+         prints the complete result.\n\nFlags:\n",
+        spec.name, spec.about, spec.endpoint
+    );
+    for flag in spec.flags() {
+        let mut name = flag["name"].as_str().unwrap_or_default().to_owned();
+        if let (true, Some(value)) = (name.starts_with("--"), flag["value"].as_str()) {
+            let _ = write!(name, " <{value}>");
+        }
+        let _ = writeln!(text, "\n  {name}");
+        text.push_str(&indented(
+            flag["about"].as_str().unwrap_or_default(),
+            "    ",
+        ));
+    }
+    text.push_str("\nCompact fields:\n");
+    let lines: Vec<Vec<String>> = spec
+        .fields
+        .iter()
+        .map(|field| {
+            vec![
+                format!("  {}", field.name),
+                format!("{} ({})", field.about, field.from),
+            ]
+        })
+        .collect();
+    text.push_str(&output::aligned(&lines));
+    text.push('\n');
+    text.push_str(&spec.help());
+    text.push('\n');
+    text
 }
 
 /// The failure for a path the catalogue does not hold, with the nearest paths it does.

@@ -131,6 +131,23 @@ pub fn cost(usd: f64) -> String {
     text.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
+/// The summary line of a call, such as `20000 Ok. · 1 task · 100 items · 0.002 USD · 1.24 s`:
+/// the response's status, its tasks, and [`summary_tail`].
+pub fn response_summary(response: &Response, elapsed: Duration) -> String {
+    format!(
+        "{} {} · {}{}",
+        response.status_code(),
+        response.status_message(),
+        counted(response.tasks().len(), "task"),
+        summary_tail(
+            response.failed_tasks().count(),
+            items_in(response),
+            response.total_cost(),
+            elapsed
+        )
+    )
+}
+
 /// The end of the summary line of a call: the tasks that failed, the rows, the actual cost
 /// and the time taken, such as `, 1 failed · 100 items · 0.002 USD · 1.24 s`.
 pub fn summary_tail(failed: usize, items: usize, usd: Option<f64>, elapsed: Duration) -> String {

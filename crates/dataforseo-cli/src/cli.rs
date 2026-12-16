@@ -11,6 +11,7 @@ use crate::commands::describe::DescribeArgs;
 use crate::commands::geo::LookupArgs;
 use crate::commands::runs::RunsCommand;
 use crate::commands::search::SearchArgs;
+use crate::commands::serp::SerpCommand;
 
 /// The whole DataForSEO v3 API on the command line, for AI agents and scripts.
 #[derive(Debug, Parser)]
@@ -51,8 +52,11 @@ pub enum Command {
     /// again without posting or paying
     #[command(subcommand)]
     Runs(RunsCommand),
-    /// Find endpoints by what they do, offline
+    /// Find endpoints and commands by what they do, offline
     Search(SearchArgs),
+    /// Search engine results: organic results for a query, as compact rows
+    #[command(subcommand)]
+    Serp(SerpCommand),
 }
 
 /// The flags every command accepts, before or after the command's name.

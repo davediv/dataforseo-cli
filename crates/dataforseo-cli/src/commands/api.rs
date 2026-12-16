@@ -31,10 +31,8 @@ use std::time::Instant;
 
 use clap::{ArgGroup, Args, ValueEnum};
 use dataforseo_client::catalogue::{Catalogue, Endpoint, Kind, ParameterLocation};
-use dataforseo_client::{
-    Method, Response, bare_path, normalise_path, trimmed_path, untrimmed_path,
-};
-use serde_json::{Map, Value, json};
+use dataforseo_client::{Method, Response, bare_path, trimmed_path, untrimmed_path};
+use serde_json::{Map, Value};
 
 use crate::bulk::{self, Line};
 use crate::config::{MAX_CONCURRENCY, parse_max_cost};
@@ -256,21 +254,9 @@ pub fn execute(args: ApiArgs, shell: &mut Shell) -> Result<(), Failure> {
             client.request(request.method, &request.path, body).await
         }
     })??;
-    // The summary line, such as `20000 Ok. · 1 task · 100 items · 0.002 USD · 1.24 s`.
     let tasks = response.tasks().len();
     let failed = response.failed_tasks().count();
-    let summary = format!(
-        "{} {} · {}{}",
-        response.status_code(),
-        response.status_message(),
-        output::counted(tasks, "task"),
-        output::summary_tail(
-            failed,
-            output::items_in(&response),
-            response.total_cost(),
-            started.elapsed()
-        )
-    );
+    let summary = output::response_summary(&response, started.elapsed());
     let failure = response
         .check()
         .err()
@@ -400,21 +386,8 @@ fn not_in_catalogue(catalogue: &Catalogue, path: &str) -> String {
 /// Prints the request `--dry-run` would have sent: its method, the path and full URL it
 /// goes to, and its body (`null` for a GET).
 fn dry_run(shell: &mut Shell, shape: &Shape, request: &Request) -> Result<(), Failure> {
-    let printed = planned(shell, request)?;
+    let printed = request::planned(shell, request)?;
     shape.print(shell, printed)
-}
-
-/// A request as `--dry-run` prints it.
-fn planned(shell: &Shell, request: &Request) -> Result<Value, Failure> {
-    // The URL depends on the host and never on the credentials, which a dry run does not
-    // need, and the client itself is never built.
-    let url = shell.client("", "").url(&request.path)?;
-    Ok(json!({
-        "method": request.method.as_str(),
-        "path": normalise_path(&request.path),
-        "url": url,
-        "body": request.body,
-    }))
 }
 
 /// The tasks of a bulk run: each line of the input over the task the `name=value`
@@ -503,7 +476,7 @@ fn bulk_dry_run(
             body: Some(body),
             ..request.clone()
         };
-        planned_requests.push(planned(shell, &one)?);
+        planned_requests.push(request::planned(shell, &one)?);
     }
     shape.print(shell, Value::Array(planned_requests))
 }

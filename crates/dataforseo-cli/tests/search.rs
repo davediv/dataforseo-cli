@@ -65,10 +65,12 @@ fn each_result_has_a_path_family_kind_and_one_line_description() {
     assert!(!results.is_empty());
     for result in &results {
         let object = result.as_object().unwrap();
-        assert_eq!(
-            object.keys().collect::<Vec<_>>(),
-            ["path", "family", "kind", "description"]
-        );
+        let keys: &[&str] = if result["kind"] == "command" {
+            &["command", "path", "family", "kind", "description"]
+        } else {
+            &["path", "family", "kind", "description"]
+        };
+        assert_eq!(object.keys().collect::<Vec<_>>(), keys);
         assert_eq!(result["family"], "serp");
         let description = result["description"].as_str().unwrap();
         assert!(!description.is_empty() && !description.contains('\n'));
@@ -91,7 +93,34 @@ fn ten_results_by_default_and_the_limit_flag_changes_the_number() {
 fn the_same_path_words_rank_the_live_endpoint_before_the_queued_ones() {
     let results = found(&["google", "organic", "serp"]);
 
-    assert_eq!(results[0]["kind"], "live", "{:?}", paths(&results));
+    let endpoints: Vec<&Value> = results
+        .iter()
+        .filter(|result| result["kind"] != "command")
+        .collect();
+    assert_eq!(endpoints[0]["kind"], "live", "{:?}", paths(&results));
+}
+
+#[test]
+fn a_polished_command_is_listed_beside_the_endpoints_and_first_among_equals() {
+    let results = found(&["organic"]);
+
+    assert_eq!(
+        results[0]["command"],
+        "dfs serp organic",
+        "{:?}",
+        paths(&results)
+    );
+    assert_eq!(results[0]["kind"], "command");
+    assert_eq!(results[0]["path"], "serp/google/organic/live/advanced");
+    assert!(results[1..].iter().any(|result| result["kind"] == "live"));
+
+    let ran = Dfs::new().on_terminal().run(&["search", "organic"]);
+    assert!(
+        ran.stdout
+            .starts_with("dfs serp organic  (command, calls serp/google/organic/"),
+        "{}",
+        ran.stdout
+    );
 }
 
 #[test]
